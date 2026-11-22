@@ -1,0 +1,53 @@
+{
+	"name": "@aoshizuku/pi-provider",
+	"version": "0.1.0",
+	"private": false,
+	"type": "module",
+	"description": "Manage custom providers and models for pi in a panel: presets, /models discovery, per-field metadata sources",
+	"license": "MIT",
+	"author": "AoShizuku",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/AoShizuku/pi-provider.git"
+	},
+	"homepage": "https://github.com/AoShizuku/pi-provider#readme",
+	"bugs": {
+		"url": "https://github.com/AoShizuku/pi-provider/issues"
+	},
+	"keywords": [
+		"pi-package",
+		"pi-extension",
+		"provider",
+		"models"
+	],
+	"pi": {
+		"extensions": [
+			"./src/index.ts"
+		]
+	},
+	"files": [
+		"src",
+		"!src/**/*.test.ts"
+	],
+	"scripts": {
+		"typecheck": "tsc --noEmit",
+		"test": "vitest run",
+		"check": "npm run typecheck && npm run test"
+	},
+	"peerDependencies": {
+		"@earendil-works/pi-ai": "*",
+		"@earendil-works/pi-coding-agent": "*",
+		"@earendil-works/pi-tui": "*"
+	},
+	"devDependencies": {
+		"@earendil-works/pi-ai": "^1.5.0",
+		"@earendil-works/pi-coding-agent": "^1.5.0",
+		"@earendil-works/pi-tui": "^1.5.0",
+		"@types/node": "^22.0.0",
+		"typescript": "^5.9.0",
+		"vitest": "^3.2.4"
+	},
+	"publishConfig": {
+		"access": "public"
+	}
+}
