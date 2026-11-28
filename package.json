@@ -1,6 +1,6 @@
 {
 	"name": "@aoshizuku/pi-provider",
-	"version": "0.1.0",
+	"version": "0.1.1",
 	"private": false,
 	"type": "module",
 	"description": "Manage custom providers and models for pi in a panel: presets, /models discovery, per-field metadata sources",
