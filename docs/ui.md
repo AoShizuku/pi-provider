@@ -5,7 +5,7 @@
 
 ## 0. 设计语言（沿用 bg-shell / subagent）
 
-> 这张表已汇总进 `plugins/design_style.md`，那里是各插件共用的总表；这里保留本插件怎么用的那一列。
+> 这张表已汇总进 [pi-shizuku 的 `design_style.md`](https://github.com/AoShizuku/pi-shizuku/blob/main/design_style.md)，那里是各插件共用的总表；这里保留本插件怎么用的那一列。
 
 | 约定 | 来源 | 本插件怎么用 |
 |---|---|---|
