@@ -1,22 +1,40 @@
-// Effective values (DESIGN.md §3.2): default < metadata < user patch, field by field, and where each came from.
-// The panel shows the origin next to every field; registration uses the values.
+// Effective values (DESIGN.md §3.2):
+// - Custom models: default < metadata < user patch (with optional models.json shadow warning).
+// - Built-in models: pi catalog < models.json modelOverrides.
+// Every field carries its provenance tag; registration uses the computed values.
 
 import type { ProviderConfig, ProviderModelConfig } from "@earendil-works/pi-coding-agent";
 
 import { toPiApiKey } from "./auth.js";
-import { COST_KEYS, type Cost, DEFAULT_FIELDS, type MetaSnapshot, type ModelFields, type ModelPatch, type ModelState, type ProviderEntry } from "./types.js";
+import type { CatalogModelBase } from "./catalog.js";
+import { cleanOverride } from "./models-json.js";
+import {
+	COST_KEYS,
+	type CostKey,
+	type CostTier,
+	DEFAULT_FIELDS,
+	type MetaSnapshot,
+	type ModelFields,
+	type ModelOverride,
+	type ModelPatch,
+	type ModelState,
+	type ProviderEntry,
+	THINKING_LEVELS,
+	type ThinkingLevelMap,
+} from "./types.js";
 
 type ChatModelConfig = Extract<ProviderModelConfig, { reasoning: boolean }>;
 
-export type Origin = "default" | "pi" | "models.dev" | "edited";
-export type FieldKey = "name" | "contextWindow" | "maxTokens" | "reasoning" | "thinkingLevelMap" | "input" | `cost.${keyof Cost}`;
+export type Origin = "default" | "pi" | "models.dev" | "edited" | "models.json";
+export type FieldKey = "name" | "contextWindow" | "maxTokens" | "reasoning" | "thinkingLevelMap" | "input" | `cost.${CostKey}`;
 
 export interface Effective {
 	fields: ModelFields;
 	origin: Record<FieldKey, Origin>;
 }
 
-export function effective(model: Pick<ModelState, "id" | "patch">, meta: MetaSnapshot | undefined): Effective {
+/** Custom model effective values; when `shadow` (from models.json modelOverrides) covers a field, its origin is "models.json". */
+export function effective(model: Pick<ModelState, "id" | "patch">, meta: MetaSnapshot | undefined, shadow?: ModelOverride): Effective {
 	const metaOrigin: Origin = meta ? meta.ref.kind : "default";
 	const metaFields = meta?.fields ?? {};
 	const patch = model.patch;
@@ -24,17 +42,22 @@ export function effective(model: Pick<ModelState, "id" | "patch">, meta: MetaSna
 
 	const pick = <K extends "name" | "contextWindow" | "maxTokens" | "reasoning" | "input">(key: K, fallback: ModelFields[K]): ModelFields[K] => {
 		const patched = patch[key] as ModelFields[K] | undefined;
+		let value: ModelFields[K];
 		if (patched !== undefined) {
 			origin[key] = "edited";
-			return patched;
+			value = patched;
+		} else {
+			const fromMeta = metaFields[key] as ModelFields[K] | undefined;
+			if (fromMeta !== undefined) {
+				origin[key] = metaOrigin;
+				value = fromMeta;
+			} else {
+				origin[key] = "default";
+				value = fallback;
+			}
 		}
-		const fromMeta = metaFields[key] as ModelFields[K] | undefined;
-		if (fromMeta !== undefined) {
-			origin[key] = metaOrigin;
-			return fromMeta;
-		}
-		origin[key] = "default";
-		return fallback;
+		if (shadow?.[key] !== undefined) origin[key] = "models.json";
+		return value;
 	};
 
 	const fields: ModelFields = {
@@ -57,6 +80,7 @@ export function effective(model: Pick<ModelState, "id" | "patch">, meta: MetaSna
 	} else {
 		origin.thinkingLevelMap = "default";
 	}
+	if (shadow?.thinkingLevelMap && Object.keys(shadow.thinkingLevelMap).length > 0) origin.thinkingLevelMap = "models.json";
 
 	for (const key of COST_KEYS) {
 		const patched = patch.cost?.[key];
@@ -70,6 +94,59 @@ export function effective(model: Pick<ModelState, "id" | "patch">, meta: MetaSna
 		} else {
 			origin[`cost.${key}`] = "default";
 		}
+		if (shadow?.cost?.[key] !== undefined) origin[`cost.${key}`] = "models.json";
+	}
+	return { fields, origin };
+}
+
+/** Built-in model effective values: pi catalog < models.json modelOverrides (with pi's merge semantics). */
+export function effectiveBuiltin(live: CatalogModelBase, base: CatalogModelBase | undefined, override: ModelOverride): Effective {
+	const source = base ?? live;
+	const origin = {} as Record<FieldKey, Origin>;
+	const pick = <K extends "name" | "contextWindow" | "maxTokens" | "reasoning" | "input">(key: K): ModelFields[K] => {
+		const patched = override[key] as ModelFields[K] | undefined;
+		if (patched !== undefined) {
+			origin[key] = "edited";
+			return patched;
+		}
+		origin[key] = "pi";
+		return source[key];
+	};
+	const cost: ModelFields["cost"] = {
+		input: source.cost.input,
+		output: source.cost.output,
+		cacheRead: source.cost.cacheRead,
+		cacheWrite: source.cost.cacheWrite,
+		...(source.cost.imageOutput !== undefined ? { imageOutput: source.cost.imageOutput } : {}),
+		...(source.cost.tiers ? { tiers: source.cost.tiers } : {}),
+	};
+	for (const key of COST_KEYS) {
+		const patched = override.cost?.[key];
+		if (patched !== undefined) {
+			cost[key] = patched;
+			origin[`cost.${key}`] = "edited";
+		} else {
+			origin[`cost.${key}`] = "pi";
+		}
+	}
+	if (override.cost?.imageOutput !== undefined) cost.imageOutput = override.cost.imageOutput;
+	if (override.cost?.tiers !== undefined) cost.tiers = override.cost.tiers;
+
+	const fields: ModelFields = {
+		name: pick("name"),
+		contextWindow: pick("contextWindow"),
+		maxTokens: pick("maxTokens"),
+		reasoning: pick("reasoning"),
+		input: pick("input"),
+		cost,
+	};
+
+	if (override.thinkingLevelMap && Object.keys(override.thinkingLevelMap).length > 0) {
+		fields.thinkingLevelMap = { ...source.thinkingLevelMap, ...override.thinkingLevelMap };
+		origin.thinkingLevelMap = "edited";
+	} else {
+		fields.thinkingLevelMap = source.thinkingLevelMap;
+		origin.thinkingLevelMap = "pi";
 	}
 	return { fields, origin };
 }
@@ -79,8 +156,8 @@ export function isUnsourced(model: ModelState, meta: MetaSnapshot | undefined): 
 	return meta === undefined && model.patch.contextWindow === undefined && model.patch.maxTokens === undefined;
 }
 
-export function isEdited(patch: ModelPatch): boolean {
-	return Object.keys(patch).length > 0;
+export function isEdited(patch: ModelPatch | undefined): boolean {
+	return patch !== undefined && Object.keys(patch).length > 0;
 }
 
 /** Drop patch keys whose value equals what the layer below gives (no redundant patches). */
@@ -98,15 +175,54 @@ export function prunePatch(model: ModelState, meta: MetaSnapshot | undefined): M
 		if (Object.keys(cost).length === 0) delete patch.cost;
 		else patch.cost = cost;
 	}
-	for (const key of ["headers", "compat", "samplingParams"] as const) {
+	for (const key of ["headers", "compat", "samplingParams", "inputLimits", "promptCache", "samplingParamsByThinkingLevel"] as const) {
 		const value = patch[key];
 		if (value && Object.keys(value).length === 0) delete patch[key];
 	}
-	return patch;
+	return cleanOverride(patch) ?? {};
+}
+
+/** Drop built-in override keys that match the un-overridden catalog base (pi merges thinkingLevelMap / cost per key). */
+export function pruneBuiltinOverride(raw: ModelOverride | undefined, base: CatalogModelBase | undefined): ModelOverride | undefined {
+	const cleaned = cleanOverride(raw);
+	if (!cleaned) return undefined;
+	if (!base) return cleaned;
+	const next: ModelOverride = structuredClone(cleaned);
+	for (const key of ["name", "contextWindow", "maxTokens", "reasoning"] as const) {
+		if (next[key] !== undefined && next[key] === base[key]) delete next[key];
+	}
+	if (next.input && sameJson(next.input, base.input)) delete next.input;
+	if (next.thinkingLevelMap) {
+		const map: ThinkingLevelMap = { ...next.thinkingLevelMap };
+		for (const level of THINKING_LEVELS) {
+			if (!(level in map)) continue;
+			if (base.thinkingLevelMap && level in base.thinkingLevelMap && base.thinkingLevelMap[level] === map[level]) {
+				delete map[level];
+			}
+		}
+		if (Object.keys(map).length === 0) delete next.thinkingLevelMap;
+		else next.thinkingLevelMap = map;
+	}
+	if (next.cost) {
+		const cost = { ...next.cost };
+		for (const key of COST_KEYS) {
+			if (cost[key] !== undefined && cost[key] === base.cost[key]) delete cost[key];
+		}
+		if (cost.imageOutput !== undefined && cost.imageOutput === base.cost.imageOutput) delete cost.imageOutput;
+		if (cost.tiers !== undefined && sameJson(cost.tiers, base.cost.tiers)) delete cost.tiers;
+		if (Object.keys(cost).length === 0) delete next.cost;
+		else next.cost = cost;
+	}
+	return cleanOverride(next);
 }
 
 function sameJson(a: unknown, b: unknown): boolean {
 	return JSON.stringify(a) === JSON.stringify(b);
+}
+
+/** OpenAI-compatible APIs that pi applies samplingParams / samplingParamsByThinkingLevel to. */
+export function supportsSamplingParams(api: string): boolean {
+	return api === "openai-completions" || api === "openai-responses" || api === "azure-openai-responses";
 }
 
 /** The registration for one provider, or undefined when nothing should be registered. */
@@ -130,6 +246,11 @@ export function providerConfig(entry: ProviderEntry, metaOf: (modelId: string) =
 			if (compat) (config as { compat?: unknown }).compat = compat;
 			if (model.patch.headers) config.headers = model.patch.headers;
 			if (model.patch.samplingParams) (config as { samplingParams?: Record<string, unknown> }).samplingParams = model.patch.samplingParams;
+			if (model.patch.samplingParamsByThinkingLevel) {
+				(config as { samplingParamsByThinkingLevel?: unknown }).samplingParamsByThinkingLevel = model.patch.samplingParamsByThinkingLevel;
+			}
+			if (model.patch.promptCache) (config as { promptCache?: unknown }).promptCache = model.patch.promptCache;
+			if (model.patch.inputLimits) (config as { inputLimits?: unknown }).inputLimits = model.patch.inputLimits;
 			return config;
 		});
 	if (models.length === 0) return undefined;
@@ -169,4 +290,12 @@ export function parseTokens(text: string): number | undefined {
 export function formatCost(value: number): string {
 	if (value === 0) return "0";
 	return value >= 10 ? value.toFixed(1) : value.toFixed(2);
+}
+
+/** One-line summary of request-wide tiered pricing (e.g. OpenAI's >272K long-context tier). */
+export function formatCostTiers(tiers: readonly CostTier[] | undefined): string | undefined {
+	if (!tiers || tiers.length === 0) return undefined;
+	return tiers
+		.map((tier) => `>${formatTokens(tier.inputTokensAbove)}: ${formatCost(tier.input)} / ${formatCost(tier.output)} (cache ${formatCost(tier.cacheRead)})`)
+		.join(" · ");
 }

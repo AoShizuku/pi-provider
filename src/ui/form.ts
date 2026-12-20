@@ -41,15 +41,21 @@ export class HeadingRow implements Row {
 	}
 }
 
-/** A static line of text across the value area (notes, explanations). */
+/** A static line of text across the full inner width (notes, explanations). */
 export class NoteRow implements Row {
 	readonly label = "";
-	constructor(private readonly text: (theme: Theme) => string) {}
+	constructor(
+		private readonly text: (theme: Theme) => string,
+		private readonly isVisible?: () => boolean,
+	) {}
+	visible(): boolean {
+		return this.isVisible?.() ?? true;
+	}
 	focusable(): boolean {
 		return false;
 	}
-	render(theme: Theme): string {
-		return this.text(theme);
+	render(theme: Theme, width: number): string {
+		return truncateToWidth(this.text(theme), width, "…");
 	}
 }
 
@@ -125,8 +131,9 @@ export class TextRow implements Row {
 	}
 
 	tag(theme: Theme): string {
+		if (this.options.tag) return this.options.tag(theme);
 		if (this.options.readonly?.()) return theme.fg("dim", "read-only");
-		return this.options.tag?.(theme) ?? "";
+		return "";
 	}
 
 	error(): string | undefined {
@@ -275,6 +282,8 @@ export interface FormOptions {
 	rows: Row[];
 	/** Extra keys for the key line, after the field keys. */
 	hint?: string;
+	/** Read-only view (e.g. built-in provider inspection): hides save/reset hints and ignores ctrl+s. */
+	readonly?: boolean;
 	/** Save; an error string keeps the form open and shows it. */
 	save(): Promise<string | undefined> | string | undefined;
 	/** ctrl+t, when the form supports it. */
@@ -372,6 +381,10 @@ export class FormView implements Component {
 				lines.push(`  ${theme.bold(row.label)}`);
 				return;
 			}
+			if (row instanceof NoteRow) {
+				lines.push(`  ${row.render(theme, Math.max(4, inner - 2))}`);
+				return;
+			}
 			const indent = "  ".repeat(row.depth ?? 0);
 			const marker = row instanceof SectionRow ? (row.expanded ? "▾ " : "▸ ") : "";
 			const labelText = `${indent}${marker}${row.label}`;
@@ -401,6 +414,10 @@ export class FormView implements Component {
 	private hint(): string {
 		const { theme } = this;
 		if (this.escape.armed) return theme.fg("error", "unsaved changes · esc again to discard · ctrl+s to save");
+		if (this.options.readonly) {
+			const parts = [this.options.test ? "ctrl+t test" : undefined, this.options.hint, "esc close"];
+			return theme.fg("dim", parts.filter(Boolean).join(" · "));
+		}
 		const parts = ["tab/⇧tab field", "←→ choose", "ctrl+r reset", this.options.test ? "ctrl+t test" : undefined, this.options.hint, "ctrl+s save", "esc cancel"];
 		return theme.fg("dim", parts.filter(Boolean).join(" · "));
 	}
@@ -416,13 +433,15 @@ export class FormView implements Component {
 			if (wasArmed || !this.options.dirty()) return this.close(false);
 			this.escape.armed = true;
 		} else if (matchesKey(data, "ctrl+s")) {
-			void this.save();
+			if (!this.options.readonly) void this.save();
 		} else if (matchesKey(data, "ctrl+t") && this.options.test) {
 			this.options.test();
 		} else if (matchesKey(data, "ctrl+r")) {
-			const row = this.current();
-			row?.reset?.();
-			this.refocus(row);
+			if (!this.options.readonly) {
+				const row = this.current();
+				row?.reset?.();
+				this.refocus(row);
+			}
 		} else if (matchesKey(data, "tab") || kb.matches(data, "tui.select.down")) {
 			this.moveFocus(1);
 		} else if (matchesKey(data, "shift+tab") || kb.matches(data, "tui.select.up")) {

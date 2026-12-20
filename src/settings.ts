@@ -8,22 +8,32 @@ export interface ProviderFacts {
 	config: Config;
 	loadError: string | undefined;
 	configPath: string;
+	builtinOverrides?: number;
+	modelsJsonError?: string;
 }
 
 export function providerSummary(facts: ProviderFacts): string {
 	if (facts.loadError) return `config unusable: ${facts.loadError}`;
 	const providers = facts.config.providers;
-	if (providers.length === 0) return "none";
-	const enabled = providers.filter((entry) => entry.enabled);
-	const models = enabled.reduce((sum, entry) => sum + entry.models.filter((model) => model.visible).length, 0);
-	return `${enabled.length}/${providers.length} enabled · ${models} visible models`;
+	const parts: string[] = [];
+	if (providers.length > 0) {
+		const enabled = providers.filter((entry) => entry.enabled);
+		const models = enabled.reduce((sum, entry) => sum + entry.models.filter((model) => model.visible).length, 0);
+		parts.push(`${enabled.length}/${providers.length} enabled · ${models} visible models`);
+	}
+	if (facts.modelsJsonError) {
+		parts.push(`models.json error`);
+	} else if (facts.builtinOverrides && facts.builtinOverrides > 0) {
+		parts.push(`${facts.builtinOverrides} built-in override${facts.builtinOverrides === 1 ? "" : "s"}`);
+	}
+	return parts.length > 0 ? parts.join(" · ") : "none";
 }
 
 export function createSettingsProvider(facts: () => ProviderFacts): SettingsProvider {
 	return {
 		id: "pi-provider",
 		title: "pi-provider",
-		description: "Custom providers and models",
+		description: "Custom providers and built-in model overrides",
 		file: facts().configPath,
 		items(): SettingItem[] {
 			return [
@@ -31,14 +41,14 @@ export function createSettingsProvider(facts: () => ProviderFacts): SettingsProv
 					id: "panel",
 					kind: "command",
 					label: "Provider panel",
-					description: "Add, edit, refresh and test custom providers and their models.",
+					description: "Add, edit, refresh and test custom providers, and override built-in model parameters.",
 					command: "/provider",
 				},
 				{
 					id: "providers",
 					kind: "info",
 					label: "Providers",
-					description: "Custom providers registered through pi.registerProvider; models.json is never touched.",
+					description: "Custom providers via pi.registerProvider; built-in overrides via models.json modelOverrides.",
 					value: providerSummary(facts()),
 				},
 			];

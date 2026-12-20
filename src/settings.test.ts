@@ -24,6 +24,8 @@ describe("settings provider", () => {
 
 		config = { version: 1, providers: [entry("a", true, 2, 1), entry("b", false, 5)] };
 		expect(provider.items()[1]).toMatchObject({ value: "1/2 enabled · 2 visible models" });
+		expect(providerSummary({ config, loadError, configPath: "", builtinOverrides: 8 })).toBe("1/2 enabled · 2 visible models · 8 built-in overrides");
+		expect(providerSummary({ config: { version: 1, providers: [] }, loadError, configPath: "", builtinOverrides: 1 })).toBe("1 built-in override");
 
 		loadError = "bad json";
 		expect(providerSummary({ config, loadError, configPath: "" })).toBe("config unusable: bad json");

@@ -20,11 +20,16 @@ export class Store {
 	readonly configPath: string;
 	readonly cachePath: string;
 	readonly snapshotPath: string;
+	readonly modelsJsonPath: string;
+	readonly modelsStorePath: string;
 
-	constructor(readonly dir: string) {
+	constructor(readonly dir: string, agentDir?: string) {
 		this.configPath = join(dir, "config.json");
 		this.cachePath = join(dir, "cache.json");
 		this.snapshotPath = join(dir, "models-dev.json");
+		const piDir = agentDir ?? dir;
+		this.modelsJsonPath = join(piDir, "models.json");
+		this.modelsStorePath = join(piDir, "models-store.json");
 	}
 
 	loadConfig(): LoadResult<Config> {

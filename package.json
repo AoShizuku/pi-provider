@@ -3,7 +3,7 @@
 	"version": "0.1.1",
 	"private": false,
 	"type": "module",
-	"description": "Manage custom providers and models for pi in a panel: presets, /models discovery, per-field metadata sources",
+	"description": "Manage custom providers and built-in model overrides for pi in a panel: presets, /models discovery, per-field sources",
 	"license": "MIT",
 	"author": "AoShizuku",
 	"repository": {
@@ -49,5 +49,8 @@
 	},
 	"publishConfig": {
 		"access": "public"
+	},
+	"dependencies": {
+		"jsonc-parser": "^3.3.1"
 	}
 }

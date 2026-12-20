@@ -520,14 +520,14 @@ Models 页标记多个模型（同一章节内）后按 `Enter`：
 2. 鼠标：滚轮滚动列表和浮层；点击行 = 选中。要不要支持点击页签切换、点击字段聚焦，先不做。
 3. 颜色全部走主题 token（`accent`、`dim`、`muted`、`error`、`warning`、`selectedBg`、`toolErrorBg`），不自己算颜色。
 
-## 9. Phase 1 实现与本稿的差异
+## 9. 实现与本稿的差异
 
-1. **没有内置 provider**：Providers 页没有 `─ built-in ─` 分组和 `b` 键，§3.5、§6.6 推迟到 Phase 2（原因见 DESIGN §0.2 第 5 条）。预设列表里 pi 已内置的厂商照样标 `built-in · /login`，选中时提示可以直接 `/login`，回车仍按自建 provider 新增。
-2. **没有 provider 级 Model defaults**（随 Q4 一起去掉），批量编辑覆盖这个需求。
+1. **内置 provider 默认展示范围**（Phase 2 已实现）：Providers 页与 Models 页默认并列列出所有自建 provider 和**已鉴权（`/login` / 环境变量等）或已有 `modelOverrides` 的内置 provider**，按 `b` 切换展开/收起其余未鉴权的内置 provider。内置 provider 按 `r` 触发 `modelRegistry.refresh` 拉取远端目录；`x x` 为复位 `models.json` 覆写而非删除；单模型表单额外在 Cost 区以只读方式展示 `cost.tiers` 阶梯价。
+2. **没有 provider 级 Model defaults**（随 Q4 一起去掉），批量编辑覆盖这个需求（自建与内置均支持）。
 3. **选项一律 `←→` 循环**，没有做 §3.2 说的多于 5 项时的下拉；Protocol、Metadata 都是循环选择。
-4. **Headers 是一行 JSON**，不是 §3.3 的键值行；model 的 Headers / Compat / Sampling 同样是一行 JSON。
+4. **Headers / Compat / Sampling / Sampling/level / Prompt cache / Input limits** 在模型表单里是一行 JSON，不是 §3.3 的多行键值编辑器。
 5. **Metadata 候选不就地展开**（§6.2）：候选做成循环选项，"搜索其它模型"换成单独的 `Lookup as` 字段——填一个别名 id，按它去匹配元数据。
 6. **批量编辑没有思考档位**（§6.4 的 Thinking levels 行）。
 7. **新增流程先保存后测试**（Q7）：勾选完模型即保存、注册，然后后台测第一个模型，结果显示在状态列，不再弹"仍然保存 / 返回修改"。
-8. **元数据来源排序**按"来源可信度优先于匹配精度"：预设厂商 > pi 目录 > models.dev 里该模型家族的原厂（claude→anthropic、glm→zai…）> pi 也内置的 models.dev 厂商 > 其它网关；同级里限制不一致就标 `candidates`，不自动选。id 归一化时 `.` 当 `-`（`claude-opus-4.1` = `claude-opus-4-1`）。
-9. `/provider doctor`、`/provider export`、`models.json` 遮挡提示未做（Phase 2）。
+8. **元数据来源排序**按"来源可信度优先于匹配精度"：预设厂商 > pi 目录（取未覆盖的干净目录）> models.dev 里该模型家族的原厂（claude→anthropic、glm→zai…）> pi 也内置的 models.dev 厂商 > 其它网关；同级里限制不一致就标 `candidates`，不自动选。id 归一化时 `.` 当 `-`（`claude-opus-4.1` = `claude-opus-4-1`）。
+9. `/provider doctor`、`/provider export [path]`、`models.json` 遮挡提示已实现。

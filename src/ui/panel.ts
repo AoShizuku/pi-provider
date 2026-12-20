@@ -1,13 +1,13 @@
-// The bottom panel (docs/ui.md §2): Providers and Models tabs in the editor slot, like pi's own selectors, so the
-// transcript stays visible. Forms and lists open as overlays on top; the panel keeps its selection underneath.
+// The bottom panel (docs/ui.md §2): Providers and Models tabs in the editor slot, managing custom providers
+// (config.json) and built-in providers (models.json modelOverrides) side by side. Forms and lists open as overlays.
 
 import type { KeybindingsManager, Theme } from "@earendil-works/pi-coding-agent";
 import { type Component, matchesKey, type TuiMouseEvent, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 
 import { describeAuth } from "../auth.js";
-import type { Controller } from "../controller.js";
-import { effective, formatCost, formatTokens, isEdited, isUnsourced } from "../resolve.js";
-import type { ModelState, ProviderEntry } from "../types.js";
+import type { BuiltinModelView, BuiltinProviderView, Controller, CustomProviderView, ManagedProvider } from "../controller.js";
+import { effective, effectiveBuiltin, formatCost, formatTokens, isEdited, isUnsourced } from "../resolve.js";
+import type { ModelState } from "../types.js";
 import { col, Confirm, cursorBar, fit, follow, inputLabel, onSurface, printable, titledRule } from "./common.js";
 
 export type Tab = "providers" | "models";
@@ -29,19 +29,19 @@ type Filter = "all" | "unsourced" | "edited" | "hidden" | "marked";
 const FILTERS: readonly Filter[] = ["all", "unsourced", "edited", "hidden", "marked"];
 const FILTER_LABEL: Record<Filter, string> = { all: "all", unsourced: "⚠ no metadata", edited: "edited", hidden: "hidden", marked: "marked" };
 
-interface ModelLine {
-	provider: ProviderEntry;
-	/** Undefined: placeholder line of a provider without models. */
-	model?: ModelState;
-}
+type ModelLine =
+	| { kind: "custom"; provider: CustomProviderView; model?: ModelState }
+	| { kind: "builtin"; provider: BuiltinProviderView; model: BuiltinModelView };
 
 const NOTICE_MS = 5000;
 
 export class Panel implements Component {
 	tab: Tab;
 	private pSel = 0;
+	private pTop = 0;
 	private mSel = 0;
 	private mTop = 0;
+	private showAllBuiltin = false;
 	private readonly marks = new Set<string>();
 	private markProvider: string | undefined;
 	private query = "";
@@ -69,7 +69,7 @@ export class Panel implements Component {
 
 	/** Select a provider; on the Models tab, scroll its chapter to the top. */
 	focusProvider(id: string, tab: Tab): void {
-		const index = this.controller.config.providers.findIndex((entry) => entry.id === id);
+		const index = this.providers().findIndex((entry) => entry.id === id);
 		if (index >= 0) this.pSel = index;
 		this.tab = tab;
 		if (tab === "models") {
@@ -80,28 +80,35 @@ export class Panel implements Component {
 			const at = lines.findIndex((line) => line.provider.id === id);
 			if (at >= 0) {
 				this.mSel = at;
-				this.mTop = this.lineIndexOf(lines, at) - 0;
+				this.mTop = this.lineIndexOf(lines, at);
 			}
 		}
 		this.host.requestRender();
 	}
 
-	private providers(): ProviderEntry[] {
-		return this.controller.config.providers;
+	private providers(): ManagedProvider[] {
+		return this.controller.allProviders(this.showAllBuiltin);
 	}
 
 	private modelLines(): ModelLine[] {
 		const query = this.query.trim().toLowerCase();
 		const lines: ModelLine[] = [];
 		for (const provider of this.providers()) {
-			const models = provider.models.filter((model) => this.passes(provider, model, query));
-			for (const model of models) lines.push({ provider, model });
-			if (models.length === 0 && provider.models.length === 0 && this.filter === "all" && !query) lines.push({ provider });
+			if (provider.kind === "custom") {
+				const models = provider.models.filter((model) => this.passesCustom(provider, model, query));
+				for (const model of models) lines.push({ kind: "custom", provider, model });
+				if (models.length === 0 && provider.models.length === 0 && this.filter === "all" && !query) {
+					lines.push({ kind: "custom", provider });
+				}
+			} else {
+				const models = provider.models.filter((model) => this.passesBuiltin(provider, model, query));
+				for (const model of models) lines.push({ kind: "builtin", provider, model });
+			}
 		}
 		return lines;
 	}
 
-	private passes(provider: ProviderEntry, model: ModelState, query: string): boolean {
+	private passesCustom(provider: CustomProviderView, model: ModelState, query: string): boolean {
 		if (query && !model.id.toLowerCase().includes(query) && !provider.id.toLowerCase().includes(query)) return false;
 		switch (this.filter) {
 			case "all":
@@ -112,6 +119,21 @@ export class Panel implements Component {
 				return isEdited(model.patch);
 			case "hidden":
 				return !model.visible;
+			case "marked":
+				return this.markProvider === provider.id && this.marks.has(model.id);
+		}
+	}
+
+	private passesBuiltin(provider: BuiltinProviderView, model: BuiltinModelView, query: string): boolean {
+		if (query && !model.id.toLowerCase().includes(query) && !provider.id.toLowerCase().includes(query)) return false;
+		switch (this.filter) {
+			case "all":
+				return true;
+			case "unsourced":
+			case "hidden":
+				return false;
+			case "edited":
+				return model.hasOverride;
 			case "marked":
 				return this.markProvider === provider.id && this.marks.has(model.id);
 		}
@@ -129,7 +151,6 @@ export class Panel implements Component {
 			}
 			if (i < index) display++;
 		}
-		// The chapter header of the selected line, so a jump shows it.
 		return Math.max(0, display - 1);
 	}
 
@@ -140,7 +161,12 @@ export class Panel implements Component {
 	render(width: number): string[] {
 		const { theme } = this;
 		const lines = [this.header(width)];
-		if (this.controller.loadError) lines.push(theme.fg("error", truncateToWidth(`  config.json unusable, nothing registered: ${this.controller.loadError}`, width, "…")));
+		if (this.controller.loadError) {
+			lines.push(theme.fg("error", truncateToWidth(`  config.json unusable, custom providers not registered: ${this.controller.loadError}`, width, "…")));
+		}
+		if (this.controller.modelsJson.error) {
+			lines.push(theme.fg("error", truncateToWidth(`  models.json unusable, built-in edits disabled: ${this.controller.modelsJson.error}`, width, "…")));
+		}
 		lines.push("");
 		lines.push(...(this.tab === "providers" ? this.renderProviders(width) : this.renderModels(width)));
 		lines.push("", this.hint());
@@ -150,66 +176,126 @@ export class Panel implements Component {
 	private header(width: number): string {
 		const { theme } = this;
 		const tab = (name: Tab, label: string) => (this.tab === name ? theme.bold(theme.fg("accent", label)) : theme.fg("dim", label));
-		// The tabs sit on the top edge, which carries on the editor's top border; the state goes on its right.
 		const left = `${tab("providers", "Providers")}  ${tab("models", "Models")}`;
 		const notice = this.controller.notice;
 		let right: string[];
 		if (notice && Date.now() - notice.at < NOTICE_MS) right = [theme.fg(notice.level === "error" ? "error" : "success", notice.text)];
 		else {
 			const providers = this.providers();
-			const models = `${providers.reduce((sum, entry) => sum + entry.models.length, 0)} models`;
+			const totalModels = providers.reduce((sum, entry) => sum + entry.models.length, 0);
+			const models = `${totalModels} models`;
 			const full =
 				this.tab === "models"
 					? `${FILTER_LABEL[this.filter]} · ${models}${this.marks.size ? ` · ${this.marks.size} marked` : ""}`
-					: `${providers.length} providers · ${models}`;
-			// Narrow terminals keep the model count.
+					: `${providers.length} providers · ${models}${this.showAllBuiltin ? " · all built-in" : ""}`;
 			right = [full, models].map((text) => theme.fg("dim", text));
 		}
 		return titledRule(width, (rule) => theme.fg("borderMuted", rule), left, right);
 	}
 
-	private statusGlyph(entry: ProviderEntry): string {
+	private statusGlyph(entry: ManagedProvider): string {
 		const { theme } = this;
 		if (this.controller.busy.has(entry.id)) return theme.fg("accent", "●");
-		if (this.controller.registerErrors.has(entry.id)) return theme.fg("error", "!");
-		if (!entry.enabled) return theme.fg("dim", "○");
+		if (entry.kind === "custom") {
+			if (this.controller.registerErrors.has(entry.id)) return theme.fg("error", "!");
+			if (!entry.enabled) return theme.fg("dim", "○");
+			const test = this.controller.cache.providers[entry.id]?.test;
+			if (!test) return theme.fg("dim", "·");
+			return test.ok ? theme.fg("success", "✓") : theme.fg("error", "✗");
+		}
 		const test = this.controller.cache.providers[entry.id]?.test;
-		if (!test) return theme.fg("dim", "·");
-		return test.ok ? theme.fg("success", "✓") : theme.fg("error", "✗");
+		if (test) return test.ok ? theme.fg("success", "✓") : theme.fg("error", "✗");
+		return entry.auth.configured ? theme.fg("dim", "·") : theme.fg("dim", "—");
 	}
 
 	private renderProviders(width: number): string[] {
 		const { theme } = this;
 		const providers = this.providers();
-		if (providers.length === 0) return [theme.fg("dim", "  No providers yet. Press a to add one.")];
+		if (providers.length === 0) {
+			const hidden = this.controller.hiddenBuiltinCount();
+			return [
+				theme.fg(
+					"dim",
+					hidden > 0
+						? `  No custom or logged-in providers. Press a to add, or b to show ${hidden} built-in.`
+						: "  No providers yet. Press a to add one.",
+				),
+			];
+		}
 		this.pSel = Math.min(this.pSel, providers.length - 1);
 		const leftWidth = Math.min(30, Math.max(20, Math.floor(width * 0.3)));
 		const withBox = width >= 80;
 		const selected = providers[this.pSel];
 		const armed = selected ? this.confirm.isArmed(`p:${selected.id}`) : false;
-		const left = providers.map((entry, index) => {
+
+		const left: string[] = [];
+		let selectedDisplay = 0;
+		let shownBuiltinDivider = false;
+		const hasCustom = providers.some((entry) => entry.kind === "custom");
+		providers.forEach((entry, index) => {
+			if (entry.kind === "builtin" && !shownBuiltinDivider) {
+				shownBuiltinDivider = true;
+				if (hasCustom || this.showAllBuiltin) {
+					const label = this.showAllBuiltin ? "─ built-in (all) ─" : "─ built-in ─";
+					left.push(fit(theme.fg("dim", `  ${label}`), leftWidth));
+				}
+			}
 			const isSelected = index === this.pSel;
-			const visible = entry.models.filter((model) => model.visible).length;
-			const counts = `${visible}/${entry.models.length}`;
+			if (isSelected) selectedDisplay = left.length;
 			const nameWidth = Math.max(6, leftWidth - 2 - 8);
-			const name = entry.enabled ? col(entry.id, nameWidth) : theme.fg("dim", col(entry.id, nameWidth));
-			const line = `${cursorBar(theme, isSelected, isSelected && armed)}${name}${theme.fg(isSelected ? "muted" : "dim", col(counts, 5, "right"))} ${this.statusGlyph(entry)}`;
-			return isSelected ? onSurface(theme, line, leftWidth, armed) : fit(line, leftWidth);
+			if (entry.kind === "custom") {
+				const visible = entry.models.filter((model) => model.visible).length;
+				const counts = `${visible}/${entry.models.length}`;
+				const name = entry.enabled ? col(entry.id, nameWidth) : theme.fg("dim", col(entry.id, nameWidth));
+				const line = `${cursorBar(theme, isSelected, isSelected && armed)}${name}${theme.fg(isSelected ? "muted" : "dim", col(counts, 5, "right"))} ${this.statusGlyph(entry)}`;
+				left.push(isSelected ? onSurface(theme, line, leftWidth, armed) : fit(line, leftWidth));
+			} else {
+				const counts = entry.overrideCount > 0 ? `${entry.overrideCount} adj` : String(entry.models.length);
+				const name = entry.auth.configured || entry.overrideCount > 0 ? col(entry.id, nameWidth) : theme.fg("dim", col(entry.id, nameWidth));
+				const countColor = entry.overrideCount > 0 ? "accent" : isSelected ? "muted" : "dim";
+				const line = `${cursorBar(theme, isSelected, isSelected && armed)}${name}${theme.fg(countColor, col(counts, 5, "right"))} ${this.statusGlyph(entry)}`;
+				left.push(isSelected ? onSurface(theme, line, leftWidth, armed) : fit(line, leftWidth));
+			}
 		});
+
 		if (!withBox) {
-			if (selected) left.push(theme.fg("dim", `    ${selected.api} · ${selected.models.length} models · ${selected.baseUrl}`));
-			return left.slice(0, this.panelBody());
+			const max = Math.max(1, this.panelBody() - (selected ? 1 : 0));
+			this.pTop = follow(this.pTop, selectedDisplay, max, left.length);
+			const visible = left.slice(this.pTop, this.pTop + max);
+			if (selected) {
+				const summary =
+					selected.kind === "custom"
+						? `${selected.api} · ${selected.models.length} models · ${selected.baseUrl}`
+						: `built-in · ${selected.models.length} models · ${selected.authLabel}`;
+				visible.push(theme.fg("dim", `    ${summary}`));
+			}
+			return visible;
 		}
+
 		const boxWidth = width - leftWidth - 2;
-		const right = selected ? this.previewBox(selected, boxWidth, this.panelBody()) : [];
+		const right = selected
+			? selected.kind === "custom"
+				? this.previewCustomBox(selected, boxWidth, this.panelBody())
+				: this.previewBuiltinBox(selected, boxWidth, this.panelBody())
+			: [];
 		const height = Math.min(this.panelBody(), Math.max(left.length, right.length));
-		const top = follow(0, this.pSel, height, left.length);
+		this.pTop = follow(this.pTop, selectedDisplay, height, left.length);
 		const out: string[] = [];
-		for (let i = 0; i < height; i++) out.push(`${left[top + i] ?? " ".repeat(leftWidth)}  ${right[i] ?? ""}`);
+		for (let i = 0; i < height; i++) out.push(`${left[this.pTop + i] ?? " ".repeat(leftWidth)}  ${right[i] ?? ""}`);
 		return out;
 	}
 
-	private previewBox(entry: ProviderEntry, width: number, maxHeight: number): string[] {
+	private testStatusText(providerId: string): string {
+		const { theme } = this;
+		if (this.controller.busy.has(providerId)) return theme.fg("accent", "● working…");
+		const test = this.controller.cache.providers[providerId]?.test;
+		if (!test) return theme.fg("dim", "not tested");
+		return test.ok
+			? theme.fg("success", `tested ${ago(test.at)} ✓ ${test.ms ?? 0}ms`)
+			: theme.fg("error", `✗ ${test.message ?? "failed"}`);
+	}
+
+	private previewCustomBox(entry: CustomProviderView, width: number, maxHeight: number): string[] {
 		const { theme } = this;
 		const border = (text: string) => theme.fg("dim", text);
 		const inner = Math.max(10, width - 4);
@@ -218,15 +304,7 @@ export class Panel implements Component {
 		const fill = Math.max(1, width - 4 - visibleWidth(title) - visibleWidth(api));
 		const top = truncateToWidth(`${border("╭─")}${title}${border("─".repeat(fill))}${api}${border("─╮")}`, width, "");
 		const body: string[] = [theme.fg("dim", entry.baseUrl)];
-		const test = this.controller.cache.providers[entry.id]?.test;
-		const testText = this.controller.busy.has(entry.id)
-			? theme.fg("accent", "● working…")
-			: test
-				? test.ok
-					? theme.fg("success", `tested ${ago(test.at)} ✓ ${test.ms ?? 0}ms`)
-					: theme.fg("error", `✗ ${test.message ?? "failed"}`)
-				: theme.fg("dim", "not tested");
-		body.push(`${theme.fg("dim", `key ${describeAuth(entry.auth)} · `)}${testText}`);
+		body.push(`${theme.fg("dim", `key ${describeAuth(entry.auth)} · `)}${this.testStatusText(entry.id)}`);
 		const error = this.controller.registerErrors.get(entry.id);
 		if (error) body.push(theme.fg("error", `not registered: ${error}`));
 		else if (!entry.enabled) body.push(theme.fg("dim", "disabled: not registered"));
@@ -248,11 +326,47 @@ export class Panel implements Component {
 		return [top, ...body.map(row), border(`╰${"─".repeat(Math.max(0, width - 2))}╯`)];
 	}
 
+	private previewBuiltinBox(view: BuiltinProviderView, width: number, maxHeight: number): string[] {
+		const { theme } = this;
+		const border = (text: string) => theme.fg("dim", text);
+		const inner = Math.max(10, width - 4);
+		const title = theme.bold(` ${view.name !== view.id ? `${view.name} (${view.id})` : view.id} `);
+		const rightLabel = theme.fg("dim", ` built-in${view.apis.length === 1 ? ` · ${view.apis[0]}` : ""} `);
+		const fill = Math.max(1, width - 4 - visibleWidth(title) - visibleWidth(rightLabel));
+		const top = truncateToWidth(`${border("╭─")}${title}${border("─".repeat(fill))}${rightLabel}${border("─╮")}`, width, "");
+		const body: string[] = [theme.fg("dim", view.baseUrl ?? "—")];
+		body.push(`${theme.fg("dim", `auth ${view.authLabel} · `)}${this.testStatusText(view.id)}`);
+		if (view.overrideCount > 0) {
+			body.push(theme.fg("accent", `${view.overrideCount} override${view.overrideCount === 1 ? "" : "s"} in models.json`));
+		}
+		body.push("");
+		const room = Math.max(1, maxHeight - 2 - body.length);
+		const idWidth = Math.max(12, inner - 2 - 6 - 6 - 3 - 9);
+		const models = view.models;
+		const shown = models.length > room ? models.slice(0, room - 1) : models;
+		for (const model of shown) {
+			const { fields } = effectiveBuiltin(model.live, model.base, model.override);
+			const mark = model.hasOverride ? theme.fg("accent", "• ") : "  ";
+			const text = `${col(model.id, idWidth)}${col(formatTokens(fields.contextWindow), 6, "right")}${col(formatTokens(fields.maxTokens), 6, "right")}${fields.reasoning ? theme.fg("accent", "  ✻") : "   "} ${inputLabel(fields.input)}`;
+			body.push(mark + text);
+		}
+		if (shown.length < models.length) body.push(theme.fg("dim", `… ${models.length - shown.length} more · enter to open`));
+		const row = (text: string) => `${border("│")} ${fit(text, inner)} ${border("│")}`;
+		return [top, ...body.map(row), border(`╰${"─".repeat(Math.max(0, width - 2))}╯`)];
+	}
+
 	private renderModels(width: number): string[] {
 		const { theme } = this;
 		const lines = this.modelLines();
 		if (lines.length === 0) {
-			return [theme.fg("dim", this.providers().length === 0 ? "  No providers yet. Tab to Providers and press a." : "  Nothing matches. / to change the search, f to change the filter.")];
+			return [
+				theme.fg(
+					"dim",
+					this.providers().length === 0
+						? "  No providers yet. Tab to Providers and press a (or b for built-in)."
+						: "  Nothing matches. / to change the search, f to change the filter.",
+				),
+			];
 		}
 		this.mSel = Math.min(this.mSel, lines.length - 1);
 		const showCost = width >= 100;
@@ -269,21 +383,32 @@ export class Panel implements Component {
 			const entry = line.provider;
 			if (entry.id !== chapter) {
 				chapter = entry.id;
-				const visible = entry.models.filter((model) => model.visible).length;
-				// A divider inside the panel: the top edge's shape, its label muted rather than accent.
-				const counts = `${visible}/${entry.models.length}${entry.enabled ? "" : " · disabled"}`;
-				const right = [`${entry.api} · ${counts}`, counts].map((text) => theme.fg("dim", text));
-				display.push(titledRule(width, (rule) => theme.fg("borderMuted", rule), theme.fg("muted", entry.id), right));
+				if (entry.kind === "custom") {
+					const visible = entry.models.filter((model) => model.visible).length;
+					const counts = `${visible}/${entry.models.length}${entry.enabled ? "" : " · disabled"}`;
+					const right = [`${entry.api} · ${counts}`, counts].map((text) => theme.fg("dim", text));
+					display.push(titledRule(width, (rule) => theme.fg("borderMuted", rule), theme.fg("muted", entry.id), right));
+				} else {
+					const edited = entry.overrideCount > 0 ? ` · ${entry.overrideCount} edited` : "";
+					const full = `built-in · ${entry.models.length} models${edited}`;
+					const short = `built-in · ${entry.models.length}`;
+					const right = [full, short].map((text) => theme.fg("dim", text));
+					display.push(titledRule(width, (rule) => theme.fg("borderMuted", rule), theme.fg("muted", entry.id), right));
+				}
 			}
 			const isSelected = index === this.mSel;
 			if (isSelected) selectedDisplay = display.length;
 			const rowArmed = isSelected && armed;
-			if (!line.model) {
-				const text = `${cursorBar(theme, isSelected)}  ${theme.fg("dim", "no models · enter or a to add")}`;
-				display.push(isSelected ? onSurface(theme, text, width) : text);
-				return;
+			if (line.kind === "custom") {
+				if (!line.model) {
+					const text = `${cursorBar(theme, isSelected)}  ${theme.fg("dim", "no models · enter or a to add")}`;
+					display.push(isSelected ? onSurface(theme, text, width) : text);
+					return;
+				}
+				display.push(this.customModelRow(line.provider, line.model, isSelected, rowArmed, width, idWidth, showCost, showSource));
+			} else {
+				display.push(this.builtinModelRow(line.provider, line.model, isSelected, rowArmed, width, idWidth, showCost, showSource));
 			}
-			display.push(this.modelRow(entry, line.model, isSelected, rowArmed, width, idWidth, showCost, showSource));
 		});
 		const height = Math.min(this.panelBody(), display.length);
 		this.mTop = follow(this.mTop, selectedDisplay, height, display.length);
@@ -294,10 +419,20 @@ export class Panel implements Component {
 		return body;
 	}
 
-	private modelRow(entry: ProviderEntry, model: ModelState, selected: boolean, armed: boolean, width: number, idWidth: number, showCost: boolean, showSource: boolean): string {
+	private customModelRow(
+		entry: CustomProviderView,
+		model: ModelState,
+		selected: boolean,
+		armed: boolean,
+		width: number,
+		idWidth: number,
+		showCost: boolean,
+		showSource: boolean,
+	): string {
 		const { theme } = this;
 		const meta = this.controller.meta(entry.id, model.id);
-		const { fields } = effective(model, meta);
+		const shadow = this.controller.shadowingOverride(entry.id, model.id);
+		const { fields } = effective(model, meta, shadow);
 		const marked = this.markProvider === entry.id && this.marks.has(model.id);
 		const busy = this.controller.busy.has(`${entry.id}/${model.id}`);
 		const glyph = marked ? theme.fg("accent", "◆ ") : busy ? theme.fg("accent", "● ") : isUnsourced(model, meta) ? theme.fg("warning", "⚠ ") : "  ";
@@ -312,6 +447,40 @@ export class Panel implements Component {
 			const cached = this.controller.cache.providers[entry.id]?.models[model.id];
 			const source = cached?.ambiguous && !meta ? theme.fg("warning", "candidates") : meta ? theme.fg(dim, meta.ref.kind) : theme.fg("warning", "default");
 			const edited = isEdited(model.patch) ? theme.fg("accent", " • edited") : "";
+			const shadowed = shadow ? theme.fg("warning", " • models.json") : "";
+			const test = cached?.test && !cached.test.ok ? theme.fg("error", ` ✗ ${cached.test.message ?? ""}`) : "";
+			text += `  ${source}${edited}${shadowed}${test}`;
+		}
+		const line = `${cursorBar(theme, selected, armed)}${text}`;
+		return selected ? onSurface(theme, line, width, armed) : line;
+	}
+
+	private builtinModelRow(
+		provider: BuiltinProviderView,
+		model: BuiltinModelView,
+		selected: boolean,
+		armed: boolean,
+		width: number,
+		idWidth: number,
+		showCost: boolean,
+		showSource: boolean,
+	): string {
+		const { theme } = this;
+		const { fields } = effectiveBuiltin(model.live, model.base, model.override);
+		const marked = this.markProvider === provider.id && this.marks.has(model.id);
+		const busy = this.controller.busy.has(`${provider.id}/${model.id}`);
+		const glyph = marked ? theme.fg("accent", "◆ ") : busy ? theme.fg("accent", "● ") : "  ";
+		const dim = selected ? "muted" : "dim";
+		const idText = col(model.id, idWidth);
+		let text = `${glyph}${idText}${col(formatTokens(fields.contextWindow), 6, "right")}${col(formatTokens(fields.maxTokens), 6, "right")}${fields.reasoning ? theme.fg("accent", "  ✻ ") : "    "}${col(inputLabel(fields.input), 9)}`;
+		if (showCost) {
+			const cost = fields.cost.input === 0 && fields.cost.output === 0 ? "—" : `${formatCost(fields.cost.input)} / ${formatCost(fields.cost.output)}`;
+			text += theme.fg(dim, col(cost, 14, "right"));
+		}
+		if (showSource) {
+			const cached = this.controller.cache.providers[provider.id]?.models[model.id];
+			const source = theme.fg(dim, "pi");
+			const edited = model.hasOverride ? theme.fg("accent", " • edited") : "";
 			const test = cached?.test && !cached.test.ok ? theme.fg("error", ` ✗ ${cached.test.message ?? ""}`) : "";
 			text += `  ${source}${edited}${test}`;
 		}
@@ -324,31 +493,45 @@ export class Panel implements Component {
 		const armedText = this.armedText();
 		if (armedText) return theme.fg("error", armedText);
 		if (this.searching) return `${theme.fg("dim", "search")} ${this.query}${theme.inverse(" ")}${theme.fg("dim", "  enter keep · esc clear")}`;
+		const toggleBuiltIn = this.showAllBuiltin ? "b active built-in" : "b all built-in";
 		if (this.tab === "providers") {
-			return theme.fg("dim", "tab models · enter open · a add · e edit · t test · r refresh · space on/off · x delete · esc close");
+			const selected = this.providers()[this.pSel];
+			if (selected?.kind === "builtin") {
+				return theme.fg("dim", `tab models · enter open · a add · e view · t test · r refresh · x reset · ${toggleBuiltIn} · esc close`);
+			}
+			return theme.fg("dim", `tab models · enter open · a add · e edit · t test · r refresh · space on/off · x delete · ${toggleBuiltIn} · esc close`);
 		}
+		const line = this.modelLines()[this.mSel];
 		const search = this.query ? `/ search "${this.query}"` : "/ search";
+		if (line?.kind === "builtin") {
+			return theme.fg("dim", `tab providers · enter edit · space mark · t test · ${search} · f filter · [ ] chapter · x reset · esc`);
+		}
 		return theme.fg("dim", `tab providers · enter edit · space mark · h hide · a add · t test · ${search} · f filter · [ ] chapter · x delete · esc`);
 	}
 
 	private armedText(): string | undefined {
 		if (this.tab === "providers") {
 			const entry = this.providers()[this.pSel];
-			if (entry && this.confirm.isArmed(`p:${entry.id}`)) return `press x again to delete ${entry.id} (${entry.models.length} models) · any other key cancels`;
-			return undefined;
+			if (!entry || !this.confirm.isArmed(`p:${entry.id}`)) return undefined;
+			if (entry.kind === "builtin") {
+				return `press x again to reset ${entry.overrideCount} override${entry.overrideCount === 1 ? "" : "s"} on ${entry.id} · any other key cancels`;
+			}
+			return `press x again to delete ${entry.id} (${entry.models.length} models) · any other key cancels`;
 		}
 		const line = this.modelLines()[this.mSel];
 		const key = this.deleteKey(line);
 		if (!key || !this.confirm.isArmed(key)) return undefined;
 		const ids = this.targetIds(line);
-		return `press x again to delete ${ids.length === 1 ? ids[0] : `${ids.length} models`} · any other key cancels`;
+		const verb = line?.kind === "builtin" ? "reset overrides on" : "delete";
+		return `press x again to ${verb} ${ids.length === 1 ? ids[0] : `${ids.length} models`} · any other key cancels`;
 	}
 
 	/** Marked models of the selected line's provider, else the selected model. */
 	private targetIds(line: ModelLine | undefined): string[] {
-		if (!line?.model) return [];
+		if (!line) return [];
+		if (line.kind === "custom" && !line.model) return [];
 		if (this.markProvider === line.provider.id && this.marks.size > 0) return [...this.marks];
-		return [line.model.id];
+		return [line.model!.id];
 	}
 
 	private deleteKey(line: ModelLine | undefined): string | undefined {
@@ -364,7 +547,6 @@ export class Panel implements Component {
 			this.host.requestRender();
 			return;
 		}
-		// Armed: only x goes on to delete; every other key only cancels, except moves, which also move.
 		if (armed && data !== "x" && !kb.matches(data, "tui.select.up") && !kb.matches(data, "tui.select.down")) {
 			this.host.requestRender();
 			return;
@@ -389,7 +571,10 @@ export class Panel implements Component {
 		}
 		const line = this.modelLines()[this.mSel];
 		this.tab = "providers";
-		if (line) this.pSel = Math.max(0, this.providers().indexOf(line.provider));
+		if (line) {
+			const idx = this.providers().findIndex((entry) => entry.id === line.provider.id);
+			if (idx >= 0) this.pSel = idx;
+		}
 	}
 
 	private handleSearch(data: string): void {
@@ -422,17 +607,43 @@ export class Panel implements Component {
 		if (kb.matches(data, "tui.select.up")) this.pSel = Math.max(0, this.pSel - 1);
 		else if (kb.matches(data, "tui.select.down")) this.pSel = Math.min(Math.max(0, providers.length - 1), this.pSel + 1);
 		else if (data === "a") this.actions.addProvider();
-		else if (!entry) return;
+		else if (data === "b") {
+			this.showAllBuiltin = !this.showAllBuiltin;
+			const next = this.providers();
+			if (entry) {
+				const at = next.findIndex((item) => item.id === entry.id);
+				this.pSel = at >= 0 ? at : Math.min(this.pSel, Math.max(0, next.length - 1));
+			} else {
+				this.pSel = 0;
+			}
+		} else if (!entry) return;
 		else if (kb.matches(data, "tui.select.confirm")) this.focusProvider(entry.id, "models");
 		else if (data === "e") this.actions.editProvider(entry.id);
 		else if (data === "t") void this.controller.test(entry.id);
-		else if (data === "r") this.actions.refresh(entry.id);
-		else if (data === " " || matchesKey(data, "space")) {
-			if (entry.enabled && this.controller.inUse(entry.id)) this.controller.setNotice(`${entry.id} is in use; /model to switch first`, "error");
-			else this.controller.setEnabled(entry.id, !entry.enabled);
+		else if (data === "r") {
+			if (entry.kind === "custom") this.actions.refresh(entry.id);
+			else void this.controller.refreshBuiltin(entry.id);
+		} else if (data === " " || matchesKey(data, "space")) {
+			if (entry.kind === "builtin") {
+				this.controller.setNotice("built-in providers cannot be disabled", "error");
+			} else if (entry.enabled && this.controller.inUse(entry.id)) {
+				this.controller.setNotice(`${entry.id} is in use; /model to switch first`, "error");
+			} else {
+				this.controller.setEnabled(entry.id, !entry.enabled);
+			}
 		} else if (data === "x") {
-			if (this.controller.inUse(entry.id)) this.controller.setNotice(`${entry.id} is in use; /model to switch first`, "error");
-			else if (wasArmed || this.confirm.press(`p:${entry.id}`)) {
+			if (entry.kind === "builtin") {
+				if (entry.overrideCount === 0) {
+					this.controller.setNotice(`no overrides to reset on ${entry.id}`);
+				} else if (wasArmed || this.confirm.press(`p:${entry.id}`)) {
+					void this.controller.resetBuiltinOverrides(entry.id).then((error) => {
+						if (error) this.controller.setNotice(error, "error");
+						else this.controller.setNotice(`reset overrides on ${entry.id}`);
+					});
+				}
+			} else if (this.controller.inUse(entry.id)) {
+				this.controller.setNotice(`${entry.id} is in use; /model to switch first`, "error");
+			} else if (wasArmed || this.confirm.press(`p:${entry.id}`)) {
 				if (this.controller.deleteProvider(entry.id)) this.controller.setNotice(`deleted ${entry.id}`);
 			}
 		}
@@ -451,29 +662,56 @@ export class Panel implements Component {
 		else if (matchesKey(data, "end")) this.mSel = Math.max(0, lines.length - 1);
 		else if (data === "[" || data === "]") this.jumpChapter(lines, data === "]" ? 1 : -1);
 		else if (data === "/") this.searching = true;
-		else if (data === "f") {
+		else if (data === "b") {
+			this.showAllBuiltin = !this.showAllBuiltin;
+			this.mSel = 0;
+			this.mTop = 0;
+		} else if (data === "f") {
 			this.filter = FILTERS[(FILTERS.indexOf(this.filter) + 1) % FILTERS.length] ?? "all";
 			this.mSel = 0;
 			this.mTop = 0;
 		} else if (data === "a") {
-			if (currentProvider) this.actions.addModel(currentProvider.id);
+			if (!currentProvider) return;
+			if (currentProvider.kind === "builtin") this.controller.setNotice("built-in models come from pi catalog", "error");
+			else this.actions.addModel(currentProvider.id);
 		} else if (!line) return;
 		else if (kb.matches(data, "tui.select.confirm")) {
-			if (!line.model) this.actions.addModel(line.provider.id);
+			if (line.kind === "custom" && !line.model) this.actions.addModel(line.provider.id);
 			else this.actions.editModels(line.provider.id, this.targetIds(line));
-		} else if (!line.model) return;
-		else if (data === " " || matchesKey(data, "space")) this.toggleMark(line.provider.id, line.model.id);
+		} else if (line.kind === "custom" && !line.model) return;
+		else if (data === " " || matchesKey(data, "space")) this.toggleMark(line.provider.id, line.model!.id);
 		else if (data === "h") {
-			const ids = this.targetIds(line);
-			const show = ids.some((id) => !line.provider.models.find((model) => model.id === id)?.visible);
-			if (!show && ids.some((id) => this.controller.inUse(line.provider.id, id))) this.controller.setNotice("a selected model is in use; /model to switch first", "error");
-			else this.controller.setVisible(line.provider.id, ids, show);
-		} else if (data === "t") void this.controller.test(line.provider.id, line.model.id);
+			if (line.kind === "builtin") {
+				this.controller.setNotice("built-in models cannot be hidden; use /scoped-models", "error");
+			} else {
+				const ids = this.targetIds(line);
+				const show = ids.some((id) => !line.provider.models.find((model) => model.id === id)?.visible);
+				if (!show && ids.some((id) => this.controller.inUse(line.provider.id, id))) {
+					this.controller.setNotice("a selected model is in use; /model to switch first", "error");
+				} else {
+					this.controller.setVisible(line.provider.id, ids, show);
+				}
+			}
+		} else if (data === "t") void this.controller.test(line.provider.id, line.model!.id);
 		else if (data === "x") {
 			const ids = this.targetIds(line);
 			const key = this.deleteKey(line);
-			if (ids.some((id) => this.controller.inUse(line.provider.id, id))) this.controller.setNotice("a selected model is in use; /model to switch first", "error");
-			else if (key && (wasArmed || this.confirm.press(key))) {
+			if (line.kind === "builtin") {
+				const overridden = ids.filter((id) => line.provider.models.find((model) => model.id === id)?.hasOverride);
+				if (overridden.length === 0) {
+					this.controller.setNotice("no overrides to reset");
+				} else if (key && (wasArmed || this.confirm.press(key))) {
+					void this.controller.resetBuiltinOverrides(line.provider.id, overridden).then((error) => {
+						if (error) this.controller.setNotice(error, "error");
+						else {
+							this.controller.setNotice(`reset ${overridden.length === 1 ? overridden[0] : `${overridden.length} models`}`);
+							this.clearMarks();
+						}
+					});
+				}
+			} else if (ids.some((id) => this.controller.inUse(line.provider.id, id))) {
+				this.controller.setNotice("a selected model is in use; /model to switch first", "error");
+			} else if (key && (wasArmed || this.confirm.press(key))) {
 				if (this.controller.deleteModels(line.provider.id, ids)) {
 					this.controller.setNotice(`deleted ${ids.length === 1 ? ids[0] : `${ids.length} models`}`);
 					this.clearMarks();
@@ -547,14 +785,17 @@ function ago(at: number): string {
 
 /** Plain-text summary for modes without a TUI. */
 export function describeProviders(controller: Controller): string {
-	const providers = controller.config.providers;
-	if (controller.loadError) return `pi-provider: ${controller.loadError}`;
-	if (providers.length === 0) return "No providers. Open /provider in the TUI to add one.";
-	return providers
-		.map((entry) => {
-			const status = controller.registerErrors.get(entry.id) ? `error: ${controller.registerErrors.get(entry.id)}` : entry.enabled ? "enabled" : "disabled";
-			const models = entry.models.map((model) => `  ${model.visible ? " " : "-"} ${model.id}`).join("\n");
-			return `${entry.id}  ${entry.api}  ${entry.baseUrl}  (${status})\n${models}`;
-		})
-		.join("\n");
+	const sections: string[] = [];
+	if (controller.loadError) sections.push(`pi-provider config.json: ${controller.loadError}`);
+	if (controller.modelsJson.error) sections.push(`models.json: ${controller.modelsJson.error}`);
+	for (const entry of controller.config.providers) {
+		const status = controller.registerErrors.get(entry.id) ? `error: ${controller.registerErrors.get(entry.id)}` : entry.enabled ? "enabled" : "disabled";
+		const models = entry.models.map((model) => `  ${model.visible ? " " : "-"} ${model.id}`).join("\n");
+		sections.push(`${entry.id}  ${entry.api}  ${entry.baseUrl}  (${status})\n${models}`);
+	}
+	for (const view of controller.builtinProviders(false)) {
+		const adj = view.overrideCount > 0 ? `, ${view.overrideCount} overridden` : "";
+		sections.push(`${view.id}  (built-in, ${view.authLabel}, ${view.models.length} models${adj})`);
+	}
+	return sections.length > 0 ? sections.join("\n") : "No providers. Open /provider in the TUI to add one.";
 }

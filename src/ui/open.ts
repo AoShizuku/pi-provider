@@ -7,13 +7,13 @@ import type { Component, TUI } from "@earendil-works/pi-tui";
 import { type Controller, errorText, type ProviderFields } from "../controller.js";
 import { type Preset, presetsFrom } from "../models-dev.js";
 import { effective, formatTokens } from "../resolve.js";
-import type { ModelState, ProviderEntry } from "../types.js";
+import type { ModelOverride, ModelState, ProviderEntry } from "../types.js";
 import { inputLabel, OVERLAY_OPTIONS } from "./common.js";
 import { FormView } from "./form.js";
 import { type DiffItem, DiffView, type PickItem, PickerView } from "./lists.js";
-import { batchForm, modelForm } from "./model-form.js";
+import { batchForm, builtinBatchForm, builtinModelForm, modelForm } from "./model-form.js";
 import { Panel, type PanelActions, type Tab } from "./panel.js";
-import { freeId, providerForm, slugify } from "./provider-form.js";
+import { builtinProviderForm, freeId, providerForm, slugify } from "./provider-form.js";
 
 type Factory<T> = (tui: TUI, theme: Theme, keys: KeybindingsManager, done: (value: T) => void) => Component;
 
@@ -24,6 +24,8 @@ export interface OpenOptions {
 }
 
 export async function openPanel(ctx: Pick<ExtensionContext, "ui">, controller: Controller, options: OpenOptions): Promise<void> {
+	// Re-read models.json on open so hand edits show immediately.
+	controller.reloadModelsJson();
 	let panel: Panel | undefined;
 	let busy = false;
 
@@ -102,7 +104,6 @@ export async function openPanel(ctx: Pick<ExtensionContext, "ui">, controller: C
 						discovery: { mode: "endpoint" },
 						enabled: true,
 					};
-		// Form → fetch → checklist; cancelling the checklist goes back to the form with what was typed.
 		for (;;) {
 			let pending: { fields: ProviderFields; ids: string[]; url?: string } | undefined;
 			const saved = await form(() => {
@@ -136,7 +137,6 @@ export async function openPanel(ctx: Pick<ExtensionContext, "ui">, controller: C
 			if (!controller.saveProvider(fields, models)) return;
 			controller.setNotice(`added ${fields.id} · ${models.length} model${models.length === 1 ? "" : "s"}`);
 			panel?.focusProvider(fields.id, "models");
-			// Q7: not a gate; the result shows in the status column.
 			void controller.test(fields.id);
 			return;
 		}
@@ -144,15 +144,24 @@ export async function openPanel(ctx: Pick<ExtensionContext, "ui">, controller: C
 
 	const editProvider = async (id: string): Promise<void> => {
 		const entry = controller.provider(id);
-		if (!entry) return;
-		const { models: _models, ...fields } = entry;
-		const saved = await form(() => providerForm(controller, fields, "edit", ({ fields: next }) => (controller.saveProvider(next) ? undefined : "not saved")));
-		if (saved) controller.setNotice(`saved ${id}`);
+		if (entry) {
+			const { models: _models, ...fields } = entry;
+			const saved = await form(() => providerForm(controller, fields, "edit", ({ fields: next }) => (controller.saveProvider(next) ? undefined : "not saved")));
+			if (saved) controller.setNotice(`saved ${id}`);
+			return;
+		}
+		controller.reloadModelsJson();
+		const builtin = controller.builtinProvider(id);
+		if (!builtin) return;
+		await form(() => builtinProviderForm(controller, builtin));
 	};
 
 	const refresh = async (id: string): Promise<void> => {
 		const entry = controller.provider(id);
-		if (!entry) return;
+		if (!entry) {
+			if (controller.builtinProvider(id)) await controller.refreshBuiltin(id);
+			return;
+		}
 		if (entry.discovery.mode === "manual") {
 			controller.setNotice(`${id} uses manual ids; add models with a in Models`, "error");
 			return;
@@ -204,18 +213,41 @@ export async function openPanel(ctx: Pick<ExtensionContext, "ui">, controller: C
 
 	const editModels = async (id: string, modelIds: string[]): Promise<void> => {
 		const entry = controller.provider(id);
-		if (!entry) return;
-		const states = entry.models.filter((model) => modelIds.includes(model.id));
-		if (states.length === 0) return;
-		const [only] = states;
+		if (entry) {
+			const states = entry.models.filter((model) => modelIds.includes(model.id));
+			if (states.length === 0) return;
+			const [only] = states;
+			const saved = await form(() =>
+				states.length === 1 && only
+					? modelForm(controller, entry, only, false, (state) => (controller.saveModels(id, [state]) ? undefined : "not saved"))
+					: batchForm(controller, entry, states, (drafts) => (controller.saveModels(id, drafts) ? undefined : "not saved")),
+			);
+			if (saved) {
+				controller.setNotice(states.length === 1 ? `saved ${only?.id}` : `saved ${states.length} models`);
+				if (states.length > 1) panel?.clearMarks();
+			}
+			return;
+		}
+		// Built-in provider: re-read models.json and capture an optimistic lock snapshot before editing.
+		controller.reloadModelsJson();
+		if (controller.modelsJson.error) {
+			controller.setNotice(`models.json error: ${controller.modelsJson.error}`, "error");
+			return;
+		}
+		const builtin = controller.builtinProvider(id);
+		if (!builtin) return;
+		const targets = builtin.models.filter((model) => modelIds.includes(model.id));
+		if (targets.length === 0) return;
+		const expected = new Map<string, ModelOverride | undefined>(targets.map((model) => [model.id, structuredClone(model.override)]));
+		const [only] = targets;
 		const saved = await form(() =>
-			states.length === 1 && only
-				? modelForm(controller, entry, only, false, (state) => (controller.saveModels(id, [state]) ? undefined : "not saved"))
-				: batchForm(controller, entry, states, (drafts) => (controller.saveModels(id, drafts) ? undefined : "not saved")),
+			targets.length === 1 && only
+				? builtinModelForm(controller, builtin, only, (draft) => controller.saveBuiltinOverrides(id, new Map([[only.id, draft]]), expected))
+				: builtinBatchForm(builtin, targets, (drafts) => controller.saveBuiltinOverrides(id, drafts, expected)),
 		);
 		if (saved) {
-			controller.setNotice(states.length === 1 ? `saved ${only?.id}` : `saved ${states.length} models`);
-			if (states.length > 1) panel?.clearMarks();
+			controller.setNotice(targets.length === 1 ? `saved ${only?.id} (models.json)` : `saved ${targets.length} models (models.json)`);
+			if (targets.length > 1) panel?.clearMarks();
 		}
 	};
 
@@ -231,7 +263,6 @@ export async function openPanel(ctx: Pick<ExtensionContext, "ui">, controller: C
 		panel = new Panel(tui, theme, keys, controller, actions, () => done(), options.tab);
 		const start = options.start;
 		if (start) {
-			// After the panel is on screen, so the overlay sits on top of it.
 			setTimeout(() => (start.action === "add" ? actions.addProvider() : actions.refresh(start.id)), 0);
 		}
 		return panel;

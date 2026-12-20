@@ -3,9 +3,9 @@
 import type { Theme } from "@earendil-works/pi-coding-agent";
 
 import { cleanKey, resolveAuth } from "../auth.js";
-import type { Controller, ProviderFields } from "../controller.js";
+import type { BuiltinProviderView, Controller, ProviderFields } from "../controller.js";
 import { type Auth, KNOWN_APIS } from "../types.js";
-import { ChoiceRow, type FormOptions, HeadingRow, type Row, SectionRow, TextRow } from "./form.js";
+import { ChoiceRow, type FormOptions, HeadingRow, NoteRow, type Row, SectionRow, TextRow } from "./form.js";
 
 export const ID_PATTERN = /^[a-z][a-z0-9._-]{0,63}$/;
 
@@ -319,6 +319,43 @@ export function providerForm(
 			if (!draft.baseUrl) return "base URL is required";
 			return save({ fields: structuredClone(draft), manualIds: parseIds(manualText) });
 		},
+	};
+}
+
+/** Read-only inspection view for a pi built-in provider (docs/ui.md §3.5). */
+export function builtinProviderForm(controller: Controller, view: BuiltinProviderView): FormOptions {
+	const ro = (label: string, value: string, tag?: (theme: Theme) => string): TextRow =>
+		new TextRow({ label, get: () => value, readonly: () => true, tag: tag ?? (() => "") });
+	const rows: Row[] = [
+		new NoteRow((theme) => theme.fg("dim", "Built-in provider from pi catalog. Edit models in Models tab; configure auth with /login.")),
+		ro("Name", view.name),
+		ro("ID", view.id),
+		ro("Protocol", view.apis.join(", ") || "—"),
+		ro("Base URL", view.baseUrl ?? "—"),
+		ro("Auth", view.authLabel, (theme) => (view.auth.configured ? theme.fg("success", "configured") : theme.fg("dim", "not set"))),
+		ro("Models", `${view.models.length}${view.overrideCount > 0 ? ` (${view.overrideCount} overridden in models.json)` : ""}`),
+	];
+	const mj = view.modelsJson;
+	if (mj && (mj.baseUrl || mj.headers || mj.compat || mj.apiKey)) {
+		rows.push(new HeadingRow("models.json (hand-written, read-only)"));
+		if (mj.baseUrl) rows.push(ro("Base URL", mj.baseUrl));
+		if (mj.apiKey) rows.push(ro("API key", mj.apiKey.startsWith("$") || mj.apiKey.startsWith("!") ? mj.apiKey : "••••"));
+		if (mj.headers) rows.push(ro("Headers", `${Object.keys(mj.headers).length} set`));
+		if (mj.compat) rows.push(ro("Compat", `${Object.keys(mj.compat).length} set`));
+	}
+	return {
+		title: `Provider · ${view.id} (built-in)`,
+		rows,
+		readonly: true,
+		dirty: () => false,
+		status: (theme) => {
+			if (controller.busy.has(view.id)) return theme.fg("accent", `● testing ${view.id}…`);
+			const result = controller.cache.providers[view.id]?.test;
+			if (!result) return undefined;
+			return result.ok ? theme.fg("success", `✓ test ok (${result.model ?? ""}) · ${result.ms ?? 0}ms`) : theme.fg("error", `✗ ${result.message ?? "failed"}`);
+		},
+		test: () => void controller.test(view.id),
+		save: () => undefined,
 	};
 }
 

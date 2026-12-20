@@ -8,13 +8,31 @@ export type ThinkingLevelMap = Partial<Record<ThinkingLevel, string | null>>;
 
 export type InputKind = "text" | "image";
 
-export interface Cost {
+export interface CostTier {
+	inputTokensAbove: number;
 	input: number;
 	output: number;
 	cacheRead: number;
 	cacheWrite: number;
 }
-export const COST_KEYS: readonly (keyof Cost)[] = ["input", "output", "cacheRead", "cacheWrite"];
+
+export interface Cost {
+	input: number;
+	output: number;
+	cacheRead: number;
+	cacheWrite: number;
+	imageOutput?: number;
+	tiers?: CostTier[];
+}
+export type CostKey = "input" | "output" | "cacheRead" | "cacheWrite";
+export const COST_KEYS: readonly CostKey[] = ["input", "output", "cacheRead", "cacheWrite"];
+
+export interface PromptCache {
+	short?: number;
+	long?: number;
+}
+
+export type SamplingByLevel = Partial<Record<ThinkingLevel, Record<string, unknown>>>;
 
 /** The model fields that have a metadata source and show a provenance tag. */
 export interface ModelFields {
@@ -27,7 +45,7 @@ export interface ModelFields {
 	cost: Cost;
 }
 
-/** What the user changed on one model. Only keys present here are written. */
+/** What the user changed on one model (custom patch or built-in modelOverrides). Only keys present here are written. */
 export interface ModelPatch {
 	name?: string;
 	contextWindow?: number;
@@ -35,11 +53,16 @@ export interface ModelPatch {
 	reasoning?: boolean;
 	thinkingLevelMap?: ThinkingLevelMap;
 	input?: InputKind[];
+	inputLimits?: Record<string, unknown>;
 	cost?: Partial<Cost>;
+	promptCache?: PromptCache;
 	headers?: Record<string, string>;
 	compat?: Record<string, unknown>;
 	samplingParams?: Record<string, unknown>;
+	samplingParamsByThinkingLevel?: SamplingByLevel;
 }
+
+export type ModelOverride = ModelPatch;
 
 export type SourceKind = "pi" | "models.dev";
 export interface SourceRef {

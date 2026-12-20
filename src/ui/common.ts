@@ -123,6 +123,7 @@ export const ORIGIN_TAG: Record<Origin, { text: string; color: ThemeColor }> = {
 	pi: { text: "pi", color: "dim" },
 	"models.dev": { text: "models.dev", color: "dim" },
 	edited: { text: "• edited", color: "accent" },
+	"models.json": { text: "• models.json", color: "warning" },
 };
 
 export function originTag(theme: Theme, origin: Origin): string {

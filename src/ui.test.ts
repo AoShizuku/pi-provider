@@ -1,12 +1,14 @@
-import { mkdtempSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ExtensionContext, KeybindingsManager, ProviderConfig, Theme } from "@earendil-works/pi-coding-agent";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { Controller, type RegistryLike, type SessionLike } from "./controller.js";
+import { loadModelsJson } from "./models-json.js";
 import { Store } from "./store.js";
 import { openPanel } from "./ui/open.js";
 
@@ -257,6 +259,152 @@ describe("panel flows", () => {
 		}
 		press(form, "\x1b");
 		await flush();
+		press(panel, "\x1b");
+		await opened;
+	});
+
+	it("manages built-in providers side by side: inspect, single edit, batch edit, reset, and b toggle", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-provider-ui-bi-"));
+		const store = new Store(join(dir, "pi-provider"), dir);
+		const registered = new Map<string, ProviderConfig>();
+		const setModelCalls: Model<Api>[] = [];
+		const overrides = () => loadModelsJson(store.modelsJsonPath).providers["openai-codex"]?.modelOverrides ?? {};
+		const codexModels = () =>
+			["gpt-6.3-astra", "gpt-6.2-astra"].map((id) => ({
+				provider: "openai-codex",
+				id,
+				name: id,
+				api: "openai-codex-responses",
+				baseUrl: "https://chatgpt.com/backend-api",
+				reasoning: true,
+				input: ["text", "image"],
+				contextWindow: overrides()[id]?.contextWindow ?? 272000,
+				maxTokens: overrides()[id]?.maxTokens ?? 128000,
+				cost: {
+					input: 8,
+					output: 40,
+					cacheRead: 0.4,
+					cacheWrite: 10,
+					tiers: [{ inputTokensAbove: 272000, input: 16, output: 60, cacheRead: 0.8, cacheWrite: 20 }],
+				},
+			})) as unknown as Model<Api>[];
+		const anthropicModel = {
+			provider: "anthropic",
+			id: "claude-opus-4-1",
+			name: "Claude Opus 4.1",
+			api: "anthropic-messages",
+			baseUrl: "https://api.anthropic.com",
+			reasoning: true,
+			input: ["text", "image"],
+			contextWindow: 200000,
+			maxTokens: 32000,
+			cost: { input: 15, output: 75, cacheRead: 1.5, cacheWrite: 18.75 },
+		} as unknown as Model<Api>;
+		const all = () => [...codexModels(), anthropicModel];
+		let active: Model<Api> | undefined = codexModels()[0];
+		const controller = new Controller(store, {
+			registerProvider: (name, config) => registered.set(name, config),
+			unregisterProvider: (name) => registered.delete(name),
+			setModel: async (model) => {
+				active = model;
+				setModelCalls.push(model);
+				return true;
+			},
+		});
+		controller.attach({
+			modelRegistry: {
+				getAll: all,
+				getAvailable: codexModels,
+				find: (p, id) => all().find((m) => m.provider === p && m.id === id),
+				getProviderAuthStatus: (p) => (p === "openai-codex" ? { configured: true, source: "stored" } : { configured: false }),
+				refresh: async () => ({ aborted: false, errors: new Map() }),
+				complete: async () => ({ stopReason: "stop" }),
+			},
+			get model() {
+				return active;
+			},
+		});
+		controller.snapshot = { fetchedAt: Date.now(), providers: [] };
+
+		const ui = fakeUi();
+		const opened = openPanel(ui.ctx, controller, { tab: "providers" });
+		const panel = ui.top();
+		cleanups.push(() => panel.dispose?.());
+
+		// Authenticated built-in shows by default; unauthenticated anthropic appears only after pressing b.
+		expect(panel.render(120).join("\n")).toContain("openai-codex");
+		expect(panel.render(120).join("\n")).not.toContain("anthropic");
+		press(panel, "b");
+		expect(panel.render(120).join("\n")).toContain("anthropic");
+		press(panel, "b");
+		expect(panel.render(120).join("\n")).not.toContain("anthropic");
+
+		// e opens read-only built-in provider view.
+		press(panel, "e");
+		await flush();
+		const roForm = ui.top();
+		expect(roForm.render(120).join("\n")).toContain("openai-codex (built-in)");
+		for (const width of [50, 79, 99, 140]) {
+			for (const line of roForm.render(width)) expect(visibleWidth(line)).toBeLessThanOrEqual(width);
+		}
+		press(roForm, "\x1b");
+		await flush();
+
+		// Enter jumps to Models tab for openai-codex; Enter edits gpt-6.3-astra.
+		press(panel, ENTER);
+		expect(panel.render(120).join("\n")).toContain("built-in · 2 models");
+		press(panel, ENTER);
+		await flush();
+		const mForm = ui.top();
+		const beforeText = mForm.render(120).join("\n");
+		expect(beforeText).toContain("gpt-6.3-astra (built-in)");
+		expect(beforeText).toContain(">272K");
+		// Focus order: ID (readonly) -> Name -> Context
+		press(mForm, TAB, TAB);
+		press(mForm, ...Array(6).fill(BACKSPACE));
+		type(mForm, "400k");
+		expect(mForm.render(120).join("\n")).toContain("edited");
+		for (const width of [50, 79, 99, 140]) {
+			for (const line of mForm.render(width)) expect(visibleWidth(line)).toBeLessThanOrEqual(width);
+		}
+		press(mForm, CTRL_S);
+		await flush();
+
+		expect(existsSync(store.modelsJsonPath)).toBe(true);
+		expect(overrides()["gpt-6.3-astra"]).toEqual({ contextWindow: 400000 });
+		expect(setModelCalls).toHaveLength(1);
+		expect(active?.contextWindow).toBe(400000);
+
+		// Space marks both models, Enter opens builtinBatchForm → set Context to 500k.
+		press(panel, " ", DOWN, " ", ENTER);
+		await flush();
+		const batch = ui.top();
+		expect(batch.render(120).join("\n")).toContain("Edit 2 models · openai-codex (built-in)");
+		type(batch, "500k");
+		press(batch, CTRL_S);
+		await flush();
+		expect(overrides()).toEqual({
+			"gpt-6.3-astra": { contextWindow: 500000 },
+			"gpt-6.2-astra": { contextWindow: 500000 },
+		});
+
+		// x x on selected model resets its override without deleting the model.
+		press(panel, "x");
+		expect(panel.render(120).join("\n")).toContain("reset overrides");
+		press(panel, "x");
+		await flush();
+		expect(overrides()["gpt-6.2-astra"]).toBeUndefined();
+		expect(overrides()["gpt-6.3-astra"]).toEqual({ contextWindow: 500000 });
+
+		// Tab back to Providers, x x resets remaining provider overrides.
+		press(panel, TAB);
+		press(panel, "x");
+		expect(panel.render(120).join("\n")).toContain("reset 1 override");
+		press(panel, "x");
+		await flush();
+		expect(loadModelsJson(store.modelsJsonPath).providers["openai-codex"]).toBeUndefined();
+		expect(readFileSync(store.modelsJsonPath, "utf8")).toContain('"providers"');
+
 		press(panel, "\x1b");
 		await opened;
 	});

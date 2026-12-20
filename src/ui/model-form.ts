@@ -1,18 +1,42 @@
-// Model forms (docs/ui.md §6): one model with a source tag per field, or a batch of models where only the
-// fields you change are written.
+// Model forms (docs/ui.md §6): single model with per-field provenance tags, or batch edit where only changed
+// fields are written. Shared across custom providers (config.json) and built-in providers (models.json).
 
 import type { KeybindingsManager, Theme } from "@earendil-works/pi-coding-agent";
 import { matchesKey, truncateToWidth } from "@earendil-works/pi-tui";
 
-import type { Controller } from "../controller.js";
+import type { BuiltinModelView, BuiltinProviderView, Controller } from "../controller.js";
 import { pickAuto, refKey } from "../metadata.js";
-import { effective, type FieldKey, formatCost, formatTokens, parseTokens } from "../resolve.js";
-import { COST_KEYS, type Cost, type InputKind, type ModelState, type ProviderEntry, type SourcePin, THINKING_LEVELS, type ThinkingLevel, type ThinkingLevelMap } from "../types.js";
+import { checkInputLimits, checkPromptCache, checkSamplingByLevel } from "../models-json.js";
+import {
+	effective,
+	effectiveBuiltin,
+	type FieldKey,
+	formatCost,
+	formatCostTiers,
+	formatTokens,
+	parseTokens,
+	supportsSamplingParams,
+} from "../resolve.js";
+import {
+	COST_KEYS,
+	type CostKey,
+	type InputKind,
+	type ModelOverride,
+	type ModelPatch,
+	type ModelState,
+	type PromptCache,
+	type ProviderEntry,
+	type SamplingByLevel,
+	type SourcePin,
+	THINKING_LEVELS,
+	type ThinkingLevel,
+	type ThinkingLevelMap,
+} from "../types.js";
 import { originTag, printable } from "./common.js";
-import { ChoiceRow, type FormOptions, HeadingRow, type Row, SectionRow, TextRow } from "./form.js";
+import { ChoiceRow, type FormOptions, HeadingRow, NoteRow, type Row, SectionRow, TextRow } from "./form.js";
 import { jsonRow } from "./provider-form.js";
 
-const COST_LABEL: Record<keyof Cost, string> = { input: "Input", output: "Output", cacheRead: "Cache read", cacheWrite: "Cache write" };
+const COST_LABEL: Record<CostKey, string> = { input: "Input", output: "Output", cacheRead: "Cache read", cacheWrite: "Cache write" };
 const INPUT_OPTIONS: { value: InputKind[]; label: string }[] = [
 	{ value: ["text"], label: "text" },
 	{ value: ["text", "image"], label: "text + image" },
@@ -23,13 +47,86 @@ function parseCost(text: string): number | undefined {
 	return text.trim() !== "" && Number.isFinite(value) && value >= 0 ? value : undefined;
 }
 
-/** The single-model form. `isNew`: a manually added model, the id is editable and matched as you type. */
+const ADVANCED_KEYS = ["headers", "compat", "samplingParams", "samplingParamsByThinkingLevel", "promptCache", "inputLimits"] as const;
+
+function advancedSection(patch: ModelPatch, api: string): { section: SectionRow; rows: Row[] } {
+	const section = new SectionRow("Advanced", (theme) => {
+		const set = ADVANCED_KEYS.filter((key) => patch[key] && Object.keys(patch[key] ?? {}).length > 0);
+		return theme.fg("dim", set.length > 0 ? set.join(" · ") : "headers · compat · sampling · cache · limits");
+	});
+	const rows: Row[] = [
+		jsonRow(
+			"Headers",
+			() => patch.headers,
+			(value) => {
+				if (value) patch.headers = value as Record<string, string>;
+				else delete patch.headers;
+			},
+			(value) => (Object.values(value).every((item) => typeof item === "string") ? undefined : "values must be strings"),
+			{ depth: 1, parent: section },
+		),
+		jsonRow(
+			"Compat",
+			() => patch.compat,
+			(value) => {
+				if (value) patch.compat = value;
+				else delete patch.compat;
+			},
+			undefined,
+			{ depth: 1, parent: section },
+		),
+		jsonRow(
+			"Sampling",
+			() => patch.samplingParams,
+			(value) => {
+				if (value) patch.samplingParams = value;
+				else delete patch.samplingParams;
+			},
+			undefined,
+			{ depth: 1, parent: section, visible: () => supportsSamplingParams(api) },
+		),
+		jsonRow(
+			"Sampling/level",
+			() => patch.samplingParamsByThinkingLevel as Record<string, unknown> | undefined,
+			(value) => {
+				if (value) patch.samplingParamsByThinkingLevel = value as SamplingByLevel;
+				else delete patch.samplingParamsByThinkingLevel;
+			},
+			checkSamplingByLevel,
+			{ depth: 1, parent: section, visible: () => supportsSamplingParams(api) },
+		),
+		jsonRow(
+			"Prompt cache",
+			() => patch.promptCache as Record<string, unknown> | undefined,
+			(value) => {
+				if (value) patch.promptCache = value as PromptCache;
+				else delete patch.promptCache;
+			},
+			checkPromptCache,
+			{ depth: 1, parent: section },
+		),
+		jsonRow(
+			"Input limits",
+			() => patch.inputLimits,
+			(value) => {
+				if (value) patch.inputLimits = value;
+				else delete patch.inputLimits;
+			},
+			checkInputLimits,
+			{ depth: 1, parent: section },
+		),
+	];
+	return { section, rows };
+}
+
+/** Single custom-model form. `isNew`: manually added model, id editable and matched as you type. */
 export function modelForm(controller: Controller, entry: ProviderEntry, state: ModelState, isNew: boolean, save: (state: ModelState) => string | undefined): FormOptions {
 	const draft: ModelState = structuredClone(state);
 	const start = JSON.stringify(draft);
 	const taken = new Set(entry.models.map((model) => model.id));
 	const meta = () => controller.previewMeta(entry, draft);
-	const eff = () => effective(draft, meta());
+	const shadow = () => (isNew ? undefined : controller.shadowingOverride(entry.id, draft.id));
+	const eff = () => effective(draft, meta(), shadow());
 	const tag = (key: FieldKey) => (theme: Theme) => originTag(theme, eff().origin[key]);
 	const patch = draft.patch;
 
@@ -50,10 +147,9 @@ export function modelForm(controller: Controller, entry: ProviderEntry, state: M
 			},
 		});
 
-	const costRow = (key: keyof Cost): TextRow =>
+	const costRow = (key: CostKey): TextRow =>
 		new TextRow({
 			label: `  ${COST_LABEL[key]}`,
-			// Edit the exact value; show it rounded.
 			get: () => String(eff().fields.cost[key]),
 			display: () => formatCost(eff().fields.cost[key]),
 			set: (text) => {
@@ -70,7 +166,6 @@ export function modelForm(controller: Controller, entry: ProviderEntry, state: M
 			},
 		});
 
-	// Rendering asks for the options every frame; the fuzzy scan only reruns when the lookup or pin changes.
 	let memo: { key: string; options: { value: string; label: string }[] } | undefined;
 	const metadataOptions = (): { value: string; label: string }[] => {
 		const key = `${draft.lookup || draft.id}\u0000${JSON.stringify(draft.source)}`;
@@ -117,18 +212,28 @@ export function modelForm(controller: Controller, entry: ProviderEntry, state: M
 	});
 	const levelRows = THINKING_LEVELS.map(
 		(level) =>
-			new LevelRow(level, levels, () => eff().fields.thinkingLevelMap, (map) => {
-				patch.thinkingLevelMap = map;
-			}, () => {
-				delete patch.thinkingLevelMap;
-			}),
+			new LevelRow(
+				level,
+				levels,
+				() => eff().fields.thinkingLevelMap,
+				(value) => {
+					const map: ThinkingLevelMap = { ...eff().fields.thinkingLevelMap };
+					if (value === undefined) delete map[level];
+					else map[level] = value;
+					patch.thinkingLevelMap = map;
+				},
+				() => {
+					delete patch.thinkingLevelMap;
+				},
+			),
 	);
-	const advanced = new SectionRow("Advanced", (theme) => {
-		const set = (["headers", "compat", "samplingParams"] as const).filter((key) => patch[key] && Object.keys(patch[key] ?? {}).length > 0);
-		return theme.fg("dim", set.length > 0 ? set.join(" · ") : "headers · compat · sampling");
-	});
+	const adv = advancedSection(patch, entry.api);
 
 	const rows: Row[] = [
+		new NoteRow(
+			(theme) => theme.fg("warning", "⚠ Some fields are overridden by models.json; edits to those fields will not take effect."),
+			() => shadow() !== undefined,
+		),
 		new TextRow({
 			label: "ID",
 			get: () => draft.id,
@@ -226,19 +331,8 @@ export function modelForm(controller: Controller, entry: ProviderEntry, state: M
 		new HeadingRow("Cost  $ / 1M tokens"),
 		...COST_KEYS.map(costRow),
 		new HeadingRow(""),
-		advanced,
-		jsonRow("Headers", () => patch.headers, (value) => {
-			if (value) patch.headers = value as Record<string, string>;
-			else delete patch.headers;
-		}, (value) => (Object.values(value).every((item) => typeof item === "string") ? undefined : "values must be strings"), { depth: 1, parent: advanced }),
-		jsonRow("Compat", () => patch.compat, (value) => {
-			if (value) patch.compat = value;
-			else delete patch.compat;
-		}, undefined, { depth: 1, parent: advanced }),
-		jsonRow("Sampling", () => patch.samplingParams, (value) => {
-			if (value) patch.samplingParams = value;
-			else delete patch.samplingParams;
-		}, undefined, { depth: 1, parent: advanced, visible: () => entry.api.startsWith("openai") }),
+		adv.section,
+		...adv.rows,
 	];
 
 	return {
@@ -252,6 +346,167 @@ export function modelForm(controller: Controller, entry: ProviderEntry, state: M
 			return result.ok ? theme.fg("success", `✓ test ok · ${result.ms ?? 0}ms`) : theme.fg("error", `✗ ${result.message ?? "failed"}`);
 		},
 		test: isNew ? undefined : () => void controller.test(entry.id, draft.id),
+		save: () => save(draft),
+	};
+}
+
+/** Single built-in model form: edits models.json modelOverrides against the un-overridden pi catalog base. */
+export function builtinModelForm(
+	controller: Controller,
+	provider: BuiltinProviderView,
+	model: BuiltinModelView,
+	save: (override: ModelOverride) => Promise<string | undefined> | string | undefined,
+): FormOptions {
+	const draft: ModelOverride = structuredClone(model.override);
+	const start = JSON.stringify(draft);
+	const base = model.base;
+	const eff = () => effectiveBuiltin(model.live, base, draft);
+	const tag = (key: FieldKey) => (theme: Theme) => originTag(theme, eff().origin[key]);
+
+	const numberRow = (label: string, key: "contextWindow" | "maxTokens"): TextRow =>
+		new TextRow({
+			label,
+			get: () => String(eff().fields[key]),
+			set: (text) => {
+				const value = parseTokens(text);
+				if (value === undefined) return "a number, e.g. 128k";
+				draft[key] = value;
+				return undefined;
+			},
+			note: () => {
+				const current = eff().fields[key];
+				if (draft[key] !== undefined && base && base[key] !== current) {
+					return `(${formatTokens(current)} · pi ${formatTokens(base[key])})`;
+				}
+				return `(${formatTokens(current)})`;
+			},
+			tag: tag(key),
+			reset: () => {
+				delete draft[key];
+			},
+		});
+
+	const costRow = (key: CostKey): TextRow =>
+		new TextRow({
+			label: `  ${COST_LABEL[key]}`,
+			get: () => String(eff().fields.cost[key]),
+			display: () => formatCost(eff().fields.cost[key]),
+			set: (text) => {
+				const value = parseCost(text);
+				if (value === undefined) return "$ per 1M tokens";
+				draft.cost = { ...draft.cost, [key]: value };
+				return undefined;
+			},
+			tag: tag(`cost.${key}`),
+			reset: () => {
+				if (!draft.cost) return;
+				delete draft.cost[key];
+				if (Object.keys(draft.cost).length === 0) delete draft.cost;
+			},
+		});
+
+	const reasoningOn = () => eff().fields.reasoning;
+	const levels = new SectionRow("Thinking levels", (theme) => levelSummary(theme, eff().fields.thinkingLevelMap), {
+		visible: reasoningOn,
+		tag: tag("thinkingLevelMap"),
+	});
+	const levelRows = THINKING_LEVELS.map(
+		(level) =>
+			new LevelRow(
+				level,
+				levels,
+				() => eff().fields.thinkingLevelMap,
+				(value) => {
+					const next: ThinkingLevelMap = { ...draft.thinkingLevelMap };
+					if (value === undefined) delete next[level];
+					else next[level] = value;
+					if (Object.keys(next).length === 0) delete draft.thinkingLevelMap;
+					else draft.thinkingLevelMap = next;
+				},
+				() => {
+					if (!draft.thinkingLevelMap) return;
+					if (level in draft.thinkingLevelMap) {
+						delete draft.thinkingLevelMap[level];
+						if (Object.keys(draft.thinkingLevelMap).length === 0) delete draft.thinkingLevelMap;
+					} else {
+						delete draft.thinkingLevelMap;
+					}
+				},
+				!(base?.thinkingLevelMap && level in base.thinkingLevelMap),
+			),
+	);
+	const adv = advancedSection(draft, model.live.api);
+	const tiersNote = formatCostTiers(eff().fields.cost.tiers);
+
+	const rows: Row[] = [
+		new TextRow({ label: "ID", get: () => model.id, readonly: () => true }),
+		new TextRow({
+			label: "Name",
+			get: () => eff().fields.name,
+			set: (text) => {
+				if (!text.trim()) return "required";
+				draft.name = text;
+				return undefined;
+			},
+			tag: tag("name"),
+			reset: () => {
+				delete draft.name;
+			},
+		}),
+		new HeadingRow("Limits"),
+		numberRow("Context", "contextWindow"),
+		numberRow("Max output", "maxTokens"),
+		new NoteRow((theme) => theme.fg("dim", "Context window adjusts pi compaction & cost estimates; provider limits still apply.")),
+		new HeadingRow("Capabilities"),
+		new ChoiceRow<InputKind[]>({
+			label: "Input",
+			options: () => INPUT_OPTIONS,
+			get: () => eff().fields.input,
+			set: (value) => {
+				draft.input = value;
+			},
+			tag: tag("input"),
+			reset: () => {
+				delete draft.input;
+			},
+		}),
+		new ChoiceRow<boolean>({
+			label: "Reasoning",
+			options: () => [
+				{ value: true, label: "yes" },
+				{ value: false, label: "no" },
+			],
+			get: () => eff().fields.reasoning,
+			set: (value) => {
+				draft.reasoning = value;
+			},
+			tag: tag("reasoning"),
+			reset: () => {
+				delete draft.reasoning;
+			},
+		}),
+		levels,
+		...levelRows,
+		new HeadingRow("Cost  $ / 1M tokens"),
+		...COST_KEYS.map(costRow),
+		...(tiersNote ? [new NoteRow((theme) => theme.fg("dim", `  Tiers (read-only): ${tiersNote}`))] : []),
+		new HeadingRow(""),
+		adv.section,
+		...adv.rows,
+	];
+
+	return {
+		title: `Model · ${provider.id} / ${model.id} (built-in)`,
+		rows,
+		hint: "saves to models.json",
+		dirty: () => JSON.stringify(draft) !== start,
+		status: (theme) => {
+			const result = controller.cache.providers[provider.id]?.models[model.id]?.test;
+			if (controller.busy.has(`${provider.id}/${model.id}`)) return theme.fg("accent", `● testing ${model.id}…`);
+			if (!result) return undefined;
+			return result.ok ? theme.fg("success", `✓ test ok · ${result.ms ?? 0}ms`) : theme.fg("error", `✗ ${result.message ?? "failed"}`);
+		},
+		test: () => void controller.test(provider.id, model.id),
 		save: () => save(draft),
 	};
 }
@@ -277,8 +532,9 @@ class LevelRow implements Row {
 		private readonly level: ThinkingLevel,
 		readonly parent: SectionRow,
 		private readonly get: () => ThinkingLevelMap | undefined,
-		private readonly set: (map: ThinkingLevelMap) => void,
+		private readonly setValue: (value: string | null | undefined) => void,
 		private readonly clear: () => void,
+		private readonly allowDefault = true,
 	) {
 		this.label = level;
 	}
@@ -295,10 +551,8 @@ class LevelRow implements Row {
 	}
 
 	private write(state: LevelState, value: string): void {
-		const map: ThinkingLevelMap = { ...this.get() };
-		if (state === "default") delete map[this.level];
-		else map[this.level] = state === "unsupported" ? null : value;
-		this.set(map);
+		if (state === "default") this.setValue(undefined);
+		else this.setValue(state === "unsupported" ? null : value);
 	}
 
 	render(theme: Theme, width: number, focused: boolean): string {
@@ -310,11 +564,12 @@ class LevelRow implements Row {
 	}
 
 	handleKey(data: string, _keys: KeybindingsManager): boolean {
-		const order: LevelState[] = ["default", "unsupported", "value"];
+		const order: LevelState[] = this.allowDefault ? ["default", "unsupported", "value"] : ["unsupported", "value"];
 		const { state, value } = this.state();
 		const step = matchesKey(data, "left") ? -1 : matchesKey(data, "right") ? 1 : 0;
 		if (step !== 0) {
-			const next = order[(order.indexOf(state) + step + order.length) % order.length] ?? "default";
+			const at = order.indexOf(state);
+			const next = order[(at < 0 ? 0 : at + step + order.length) % order.length] ?? order[0] ?? "default";
 			this.write(next, next === "value" ? value || this.level : "");
 			return true;
 		}
@@ -336,7 +591,7 @@ class LevelRow implements Row {
 	}
 }
 
-/** Batch edit (docs/ui.md §6.4): fields start as the shared value or ‹mixed›; only touched fields are written. */
+/** Batch edit for custom models (docs/ui.md §6.4): fields start as shared value or ‹mixed›; only touched fields are written. */
 export function batchForm(controller: Controller, entry: ProviderEntry, states: readonly ModelState[], save: (states: ModelState[]) => string | undefined): FormOptions {
 	const drafts = states.map((state) => structuredClone(state));
 	const touched = new Set<string>();
@@ -351,58 +606,6 @@ export function batchForm(controller: Controller, entry: ProviderEntry, states: 
 		const mixed = key === "visible" ? drafts.some((draft) => draft.visible !== drafts[0]?.visible) : common(fieldReader(key)) === undefined;
 		return mixed ? theme.fg("dim", "mixed") : "";
 	};
-
-	const numberRow = (label: string, key: "contextWindow" | "maxTokens"): TextRow =>
-		new TextRow({
-			label,
-			get: () => {
-				const value = common((fields) => fields[key]);
-				return value === undefined ? "" : String(value);
-			},
-			placeholder: "‹mixed›",
-			set: (text) => {
-				const value = parseTokens(text);
-				if (value === undefined) return "a number, e.g. 128k";
-				for (const draft of drafts) draft.patch[key] = value;
-				touched.add(key);
-				return undefined;
-			},
-			note: () => {
-				const value = common((fields) => fields[key]);
-				return value === undefined ? undefined : `(${formatTokens(value)})`;
-			},
-			tag: tag(key),
-			reset: () => {
-				for (const draft of drafts) delete draft.patch[key];
-				touched.delete(key);
-			},
-		});
-
-	const costRow = (key: keyof Cost): TextRow =>
-		new TextRow({
-			label: `  ${COST_LABEL[key]}`,
-			get: () => {
-				const value = common((fields) => fields.cost[key]);
-				return value === undefined ? "" : String(value);
-			},
-			placeholder: "‹mixed›",
-			set: (text) => {
-				const value = parseCost(text);
-				if (value === undefined) return "$ per 1M tokens";
-				for (const draft of drafts) draft.patch.cost = { ...draft.patch.cost, [key]: value };
-				touched.add(`cost.${key}`);
-				return undefined;
-			},
-			tag: tag(`cost.${key}`),
-			reset: () => {
-				for (const draft of drafts) {
-					if (!draft.patch.cost) continue;
-					delete draft.patch.cost[key];
-					if (Object.keys(draft.patch.cost).length === 0) delete draft.patch.cost;
-				}
-				touched.delete(`cost.${key}`);
-			},
-		});
 
 	const MIXED = "mixed";
 	const rows: Row[] = [
@@ -422,6 +625,131 @@ export function batchForm(controller: Controller, entry: ProviderEntry, states: 
 			},
 			tag: tag("visible"),
 		}),
+		...sharedBatchRows(
+			() => drafts.map((draft) => draft.patch),
+			common,
+			touched,
+			tag,
+		),
+	];
+
+	return {
+		title: `Edit ${drafts.length} models · ${entry.id}`,
+		rows,
+		hint: "only changed fields are written",
+		dirty: () => touched.size > 0,
+		save: () => save(drafts),
+	};
+}
+
+/** Batch edit for built-in models: writes only changed/reset fields to models.json in one atomic update. */
+export function builtinBatchForm(
+	provider: BuiltinProviderView,
+	models: readonly BuiltinModelView[],
+	save: (overrides: Map<string, ModelOverride>) => Promise<string | undefined> | string | undefined,
+): FormOptions {
+	const drafts = models.map((model) => ({ model, override: structuredClone(model.override) }));
+	const touched = new Set<string>();
+	const effs = () => drafts.map(({ model, override }) => effectiveBuiltin(model.live, model.base, override).fields);
+	const common = <T>(read: (fields: ReturnType<typeof effs>[number]) => T): T | undefined => {
+		const values = effs().map(read);
+		const first = values[0];
+		return values.every((value) => JSON.stringify(value) === JSON.stringify(first)) ? first : undefined;
+	};
+	const tag = (key: string) => (theme: Theme) => {
+		if (touched.has(key)) return theme.fg("accent", "• changed");
+		return common(fieldReader(key)) === undefined ? theme.fg("dim", "mixed") : "";
+	};
+
+	const rows: Row[] = [
+		new HeadingRow(truncateToWidth(drafts.map((item) => item.model.id).join(" · "), 200, "…")),
+		...sharedBatchRows(
+			() => drafts.map((item) => item.override),
+			common,
+			touched,
+			tag,
+		),
+	];
+
+	return {
+		title: `Edit ${drafts.length} models · ${provider.id} (built-in)`,
+		rows,
+		hint: "only changed fields written to models.json",
+		dirty: () => touched.size > 0,
+		save: () => save(new Map(drafts.map((item) => [item.model.id, item.override]))),
+	};
+}
+
+function sharedBatchRows(
+	patches: () => ModelPatch[],
+	common: <T>(read: (fields: ReturnType<typeof effective>["fields"]) => T) => T | undefined,
+	touched: Set<string>,
+	tag: (key: string) => (theme: Theme) => string,
+): Row[] {
+	const MIXED = "mixed";
+	const numberRow = (label: string, key: "contextWindow" | "maxTokens"): TextRow =>
+		new TextRow({
+			label,
+			get: () => {
+				const value = common((fields) => fields[key]);
+				return value === undefined ? "" : String(value);
+			},
+			placeholder: "‹mixed›",
+			set: (text) => {
+				const value = parseTokens(text);
+				if (value === undefined) return "a number, e.g. 128k";
+				for (const patch of patches()) patch[key] = value;
+				touched.add(key);
+				return undefined;
+			},
+			note: () => {
+				const value = common((fields) => fields[key]);
+				return value === undefined ? undefined : `(${formatTokens(value)})`;
+			},
+			tag: tag(key),
+			reset: () => {
+				let cleared = false;
+				for (const patch of patches()) {
+					if (key in patch) {
+						delete patch[key];
+						cleared = true;
+					}
+				}
+				if (cleared) touched.add(key);
+				else touched.delete(key);
+			},
+		});
+
+	const costRow = (key: CostKey): TextRow =>
+		new TextRow({
+			label: `  ${COST_LABEL[key]}`,
+			get: () => {
+				const value = common((fields) => fields.cost[key]);
+				return value === undefined ? "" : String(value);
+			},
+			placeholder: "‹mixed›",
+			set: (text) => {
+				const value = parseCost(text);
+				if (value === undefined) return "$ per 1M tokens";
+				for (const patch of patches()) patch.cost = { ...patch.cost, [key]: value };
+				touched.add(`cost.${key}`);
+				return undefined;
+			},
+			tag: tag(`cost.${key}`),
+			reset: () => {
+				let cleared = false;
+				for (const patch of patches()) {
+					if (!patch.cost || !(key in patch.cost)) continue;
+					delete patch.cost[key];
+					if (Object.keys(patch.cost).length === 0) delete patch.cost;
+					cleared = true;
+				}
+				if (cleared) touched.add(`cost.${key}`);
+				else touched.delete(`cost.${key}`);
+			},
+		});
+
+	return [
 		new HeadingRow("Limits"),
 		numberRow("Context", "contextWindow"),
 		numberRow("Max output", "maxTokens"),
@@ -432,13 +760,20 @@ export function batchForm(controller: Controller, entry: ProviderEntry, states: 
 			get: () => common((fields) => fields.input) ?? MIXED,
 			set: (value) => {
 				if (value === MIXED) return;
-				for (const draft of drafts) draft.patch.input = value;
+				for (const patch of patches()) patch.input = value;
 				touched.add("input");
 			},
 			tag: tag("input"),
 			reset: () => {
-				for (const draft of drafts) delete draft.patch.input;
-				touched.delete("input");
+				let cleared = false;
+				for (const patch of patches()) {
+					if ("input" in patch) {
+						delete patch.input;
+						cleared = true;
+					}
+				}
+				if (cleared) touched.add("input");
+				else touched.delete("input");
 			},
 		}),
 		new ChoiceRow<boolean | typeof MIXED>({
@@ -451,29 +786,28 @@ export function batchForm(controller: Controller, entry: ProviderEntry, states: 
 			get: () => common((fields) => fields.reasoning) ?? MIXED,
 			set: (value) => {
 				if (value === MIXED) return;
-				for (const draft of drafts) draft.patch.reasoning = value;
+				for (const patch of patches()) patch.reasoning = value;
 				touched.add("reasoning");
 			},
 			tag: tag("reasoning"),
 			reset: () => {
-				for (const draft of drafts) delete draft.patch.reasoning;
-				touched.delete("reasoning");
+				let cleared = false;
+				for (const patch of patches()) {
+					if ("reasoning" in patch) {
+						delete patch.reasoning;
+						cleared = true;
+					}
+				}
+				if (cleared) touched.add("reasoning");
+				else touched.delete("reasoning");
 			},
 		}),
 		new HeadingRow("Cost  $ / 1M tokens"),
 		...COST_KEYS.map(costRow),
 	];
-
-	return {
-		title: `Edit ${drafts.length} models · ${entry.id}`,
-		rows,
-		hint: "only changed fields are written",
-		dirty: () => touched.size > 0,
-		save: () => save(drafts),
-	};
 }
 
 function fieldReader(key: string): (fields: ReturnType<typeof effective>["fields"]) => unknown {
-	if (key.startsWith("cost.")) return (fields) => fields.cost[key.slice(5) as keyof Cost];
+	if (key.startsWith("cost.")) return (fields) => fields.cost[key.slice(5) as CostKey];
 	return (fields) => fields[key as "contextWindow"];
 }

@@ -1,8 +1,8 @@
 # pi-provider 设计方案（总览）
 
-> 状态：**Phase 1 已实现**（`src/`，2026-11-13），和设计稿的差异记在 `docs/ui.md` §9。本文是总览，界面细节在 `docs/ui.md`。
-> 代码事实基于`pi` v1.5.2（`b4afdddf44`）；参考实现是 `refs/` 下的三个 submodule 和 `minimax-code/`。
-> 带 **【待定】** 的地方是需要你拍板的，集中列在 §6。
+> 状态：**Phase 1 + Phase 2 已实现**（`src/`），界面细节和与初稿的差异记在 `docs/ui.md` §9。本文是总览。
+> 代码事实基于 `pi` v1.5.2 ~ v1.10.0。
+> 带 **【待定】** 的地方是早期拍板记录，集中列在 §6。
 
 ## 0. 目标与结论
 
@@ -22,12 +22,14 @@
 
 ### 0.2 核心结论
 
-1. **只用 `pi.registerProvider` 注入，不读写 `models.json`。** 配置存在插件自己的目录，启动时只读本地文件注册，不发网络请求；改完当场重新注册，不需要 `/reload` 或重开 `/model`。
-   `models.json` 留给用户手写：pi 把它的 `modelOverrides` 叠在扩展注册的模型之上（`pi/packages/coding-agent/src/core/provider-composer.ts:558`），所以它天然是"最终逃生口"，本插件不需要再造一层 custom 覆盖（pi-custom-provider 的第三层）。→ §3.1
+1. **自建 provider 走 `pi.registerProvider`；内置 provider 的模型覆写写 `models.json` 的 `modelOverrides`（唯一例外）。**
+   - 自建 provider 的配置存在插件自己的 `config.json`，启动时只读本地文件注册，不发网络请求；改完当场重新注册，不需要 `/reload` 或重开 `/model`。
+   - 内置 provider 的模型覆写直接以 `models.json` 的 `providers.<id>.modelOverrides.<modelId>` 为**单一事实来源**（不存进 `config.json`，避免两份副本不一致），经 `jsonc-parser` 做格式保留的手术刀式编辑，只触碰目标键；写盘后调用 `modelRegistry.refresh({ allowNetwork: false, providers: [id] })`，若当前会话正在使用被修改的模型则同时调用 `pi.setModel()` 同步活动模型，改完同样当场生效。
+   - `models.json` 的其余部分（`$schema`、其它 provider、手写的 `baseUrl` / `headers` / `models` 等）一律只读；若 `models.json` 对自建 provider 写了 `modelOverrides`，面板里会以黄色 `• models.json` 提示遮挡。→ §3.1
 2. **存"意图 + 稀疏覆盖"，不存展开后的参数。** 每个模型只存：是否可见、元数据来源的固定选择、用户改过的字段。生效值每次按 `默认 < 元数据 < provider 级批量默认 < 用户覆盖` 现算，并且**每个字段都知道自己来自哪一层**——界面上逐字段标出来源，这是解决"参数填写"问题的核心。→ §3.2
 3. **元数据两个来源：pi 内置目录（离线）+ models.dev（缓存快照）。** 匹配先归一化（小写、去 `vendor/` 前缀、去 `:free` / `-latest` / 日期后缀）；精确或归一化命中才自动采用，**模糊匹配只当建议、不自动生效**。从 pi 目录只继承能力字段，不继承 `compat`。→ §3.3
 4. **刷新是对比，不是覆盖。** 拉 `/models` 后分成"新发现 / 已有 / 上游已下架"三组给用户勾：新发现默认不勾，下架的默认保留，被隐藏的模型保持隐藏。→ §3.4
-5. **Phase 1 只管自建 provider。** 自建 provider（中转站、本地服务）增删改查齐全。pi 内置 provider 的模型调整推迟到 Phase 2：扩展的 `ProviderConfig` 没有 `modelOverrides`（只有 `models.json` 有），扩展想改内置模型只能传 `models` 整体替换目录，这会连带丢掉用户在 `models.json` 里对这个 provider 的 `models` / `baseUrl` 改动（`provider-composer.ts` 的 `applyExtension`）。→ §3.5
+5. **两类 provider 在同一面板并列管理，内置 provider 仅阉割 provider 级和增删隐藏能力。** 扩展的 `ProviderConfigInput` 没有 `modelOverrides`（传 `models` 是整表替换，会与目录刷新和非 chat 模型冲突），native `Provider` 重载又有启动时机与 `models.json` 二次叠加问题，因此内置模型参数微调落盘到 `models.json` 的 `modelOverrides`。面板里默认并列展示自建 provider 与**已鉴权（或已有覆写）的内置 provider**，`b` 键展开全部内置 provider；单模型编辑、批量编辑、测试、目录刷新、复位覆写都与自建保持同一套交互。→ §3.5
 6. **界面沿用 bg-shell / subagent 的设计语言：列表在底部，详情和表单是浮层。** 底部面板用 `Tab` 在 Providers / Models 两页之间切换；Providers 页左列表、右侧方框预览该 provider 的模型；`Enter` 跳到 Models 页里这个 provider 的章节；新增、编辑都弹浮层表单，`Tab` 切字段。→ `docs/ui.md`
 7. **新增流程照搬 minimax-code：选预设 → 只填 key → 拉模型 → 勾选 → 测试 → 保存。** 预设来自 models.dev 加内置的 pi provider 列表；`/models` 拉不到就允许手填 id。→ `docs/ui.md` §4
 8. **写盘要稳**：原子写（tmp + rename）、写前重读、一个 provider 注册失败只影响它自己、key 支持字面量 / `$ENV` / `!cmd` 且三种形式在拉模型和测试时都先解析。三个参考实现各自在这些地方栽过跟头（§2.2）。
@@ -40,7 +42,7 @@
 | 多 key 轮换 / 负载均衡 | 需要接管请求链路，超出"配置管理"的边界 |
 | OAuth 登录 | pi 的 `/login` 已经覆盖 |
 | 管理图片模型、分类模型 | pi 支持 `type: "image" / "classifier"`，但需要实现函数，不是纯配置 |
-| 编辑 `models.json` | 那是用户的手写区，本插件只读它来提示冲突（§3.1） |
+| 编辑 `models.json` 的 provider / `models` 定义 | 本插件只写内置 provider 的 `modelOverrides`；`models.json` 其余部分只读，不管理手写自定义 provider |
 
 ## 1. 问题
 
@@ -95,7 +97,7 @@
 | 从 pi 目录继承 `compat` 导致代理不兼容 | pi-provider-hub（批量替换 compat 还会抹掉继承值） | 只继承能力字段 |
 | 搜索框里打不出 `q`（被当成取消） | fanchaozz | 搜索态下所有可打印字符都进搜索（`docs/ui.md` §2.3） |
 | `$ENV` / `!cmd` 形式的 key 被原样当 Bearer 发出 | fanchaozz | 拉模型、测试都走同一个 key 解析 |
-| 整文件读改写 `models.json`：丢注释、覆盖用户并发修改 | fanchaozz、pi-provider-hub | 不写 `models.json` |
+| 整文件读改写 `models.json`：丢注释、覆盖用户并发修改 | fanchaozz、pi-provider-hub | 自建不写 `models.json`；内置 `modelOverrides` 用 `jsonc-parser` 做格式保留的局部编辑，且写前校验与内存乐观锁 |
 | 一个 provider 配置坏了，整个扩展加载失败 | pi-provider-hub | 逐个注册，失败的标红，其它照常 |
 | 导出时 headers 里的密钥没打码 | pi-custom-provider | 导出对 apiKey 和所有 header 值打码 |
 
@@ -113,55 +115,23 @@
 - **启动**：读 `config.json` + `cache.json` + `models-dev.json`，现算生效配置，逐个 `pi.registerProvider(id, config)`。不发网络请求。某个 provider 算不出来或注册抛错，只把它标为 error（面板里红色），不影响其它 provider，也不让扩展加载失败。
 - **改动**：面板里每次保存都重新算受影响的 provider 并 `unregisterProvider` + `registerProvider`，再 `ctx.modelRegistry.refresh({ allowNetwork: false, providers: [id] })`。
 - **自建 provider**：注册完整的 `ProviderConfig`（`baseUrl`、`api`、`apiKey`、`headers`、`authHeader`、`models[]`）。扩展的 `ProviderConfig` 没有 provider 级 `compat`，provider 级 compat 在生成时并进每个模型的 `compat`（模型自己的值优先）。
-- **内置 provider**：Phase 2。~~只注册 `{ modelOverrides }`~~——实现前核对发现 `modelOverrides` 只存在于 `models.json` 的 schema（`provider-composer.ts:311` 是 `applyModelsJson` 的校验），扩展的 `ProviderConfigInput` 没有这个字段。
-- **和 `models.json` 的关系**：只读。如果 `models.json` 里也定义了同一个 provider 或给同一个模型写了 `modelOverrides`，面板里在对应字段旁标 `models.json`，提示"这个值被 models.json 覆盖了，在这里改不会生效"。
+- **内置 provider**：直接写 `<agentDir>/models.json` 的 `providers.<id>.modelOverrides.<modelId>`（不存进 `config.json`）。
+  - **写盘边界**：只触碰内置 provider 的 `modelOverrides.<modelId>.<field>`；使用 `jsonc-parser` 保留 `//` 注释、尾逗号、缩进、行尾（LF/CRLF）与 UTF-8 BOM；删除字段后清理空的 `modelOverrides` 与空的 provider 段（按 pi 的 `applyModelsJson` 规则校验，避免留下无指令键的无效 provider 段）；若现有 `models.json` 解析失败或含 pi 不认的语法，拒绝写入；写前在内存验证 pi 可解析且符合 `ModelOverrideSchema`，再原子写盘（tmp + rename）。
+  - **并发冲突**：表单打开时在内存捕获目标模型的 `modelOverrides` 快照，保存前重读磁盘比对——改了别处自动无感合并，同一模型在编辑期间被外部改过则拒绝覆盖并提示重开。
+  - **原值来源**：直接从 `@earendil-works/pi-ai/providers/all` 读取未覆盖的静态目录，并按 pi 的新鲜度规则只读叠加 `<agentDir>/models-store.json`，不靠 `cache.json` 缓存原值。
+  - **立即生效**：写盘 → `modelRegistry.refresh({ allowNetwork: false, providers: [id] })` → 若当前会话正在用被修改的模型，再调用 `pi.setModel()` 更新活动模型引用（`refresh()` 本身不更新 `agent.state.model`）。
+- **和 `models.json` 的关系**：内置 provider 的 `modelOverrides` 可读写，其余部分一律只读。如果 `models.json` 里也给自建 provider 写了 `modelOverrides`，面板里在对应字段旁标黄色 `• models.json`，提示这个值被 `models.json` 遮挡。
 
 ### 3.2 数据模型
 
 ```ts
 interface Config {
   version: 1;
-  providers: Record<string, ProviderEntry>;   // key = provider id
-  modelDefaults?: ModelPatch;                 // 全局默认，比 pi 的 128k/16k 更贴近自己的使用习惯 【待定 Q4】
+  providers: ProviderEntry[];   // 仅自建 provider；内置 provider 的覆写直接存在 models.json
 }
-
-type ProviderEntry = CustomProvider | BuiltinProvider;
-
-interface CustomProvider {
-  kind: "custom";
-  name: string;
-  preset?: string;                 // 来自哪个预设，只用于显示和"重新套用预设"
-  api: string;                     // openai-completions | openai-responses | anthropic-messages | google-generative-ai | ...
-  baseUrl: string;
-  auth: { mode: "none" } | { mode: "literal"; value: string } | { mode: "env"; name: string } | { mode: "command"; command: string };
-  authHeader?: boolean;
-  headers?: Record<string, string>;
-  compat?: Record<string, unknown>;
-  discovery: { mode: "endpoint"; path?: string } | { mode: "manual" };
-  enabled: boolean;
-  modelDefaults?: ModelPatch;      // provider 级批量默认，比如"这个中转站所有模型 ctx 都是 64k"
-  models: Record<string, ModelState>;   // key = model id，顺序 = 显示顺序
-}
-
-interface BuiltinProvider {
-  kind: "builtin";                 // 只存用户对内置模型的调整
-  models: Record<string, ModelState>;
-}
-
-interface ModelState {
-  visible: boolean;                // 自建：false 就不注册；内置：见 §6 Q2
-  source?: SourcePin;              // 钉选的元数据来源；缺省 = auto
-  patch: ModelPatch;               // 只存用户改过的字段
-  origin: "discovered" | "manual"; // 刷新时"上游已下架"只对 discovered 有意义
-}
-
-type SourcePin = { kind: "none" } | { kind: "pi"; provider: string; id: string } | { kind: "models.dev"; provider: string; id: string };
-
-type ModelPatch = Partial<Pick<ModelConfig,
-  "name" | "contextWindow" | "maxTokens" | "reasoning" | "thinkingLevelMap" | "input" | "cost"
-  | "api" | "baseUrl" | "headers" | "compat" | "samplingParams" | "samplingParamsByThinkingLevel"
-  | "promptCache" | "inputLimits">>;
 ```
+
+内置 provider 不进 `config.json`，运行时由控制器按 `getBuiltinProviders()`（加 `radius`）从 `modelRegistry` 组装视图，并与自建 provider 并列暴露给面板。内置模型只有两层来源：`pi` 目录 < `models.json`（面板中显示 `• edited`）。
 
 **生效值计算**（逐字段，每个字段同时记下来源层）：
 
@@ -213,10 +183,10 @@ pi 默认值                     source = "default"
 | 新增 / 删除 provider | ✓ | ✗（只能"清除所有调整"） |
 | 改名称、协议、baseUrl、headers、compat | ✓ | ✗（改 baseUrl 走 `models.json`，本插件不碰） |
 | key | 字面量 / `$ENV` / `!cmd`，存在 `config.json` | 显示 `/login` 状态，引导去 `/login` 【待定 Q3】 |
-| 刷新模型列表 | ✓ | ✗（来自 pi 目录） |
+| 刷新模型列表 | ✓（`GET /models` 对比） | ✓（`modelRegistry.refresh` 拉取 pi.dev 目录） |
 | 增删模型 | ✓ | ✗ |
-| 改模型参数 | ✓ | ✓（`modelOverrides`） |
-| 隐藏模型 | ✓（不注册） | 【待定 Q2】 |
+| 改模型参数（单模型 / 批量） | ✓ | ✓（`models.json` `modelOverrides`） |
+| 隐藏模型 | ✓（不注册） | ✗（用 `/scoped-models`） |
 | 测试 | ✓ | ✓ |
 
 ### 3.6 测试
@@ -264,8 +234,8 @@ pi 默认值                     source = "default"
 
 | 阶段 | 内容 |
 |---|---|
-| Phase 1 | 数据模型、生效值计算、注册；底部面板两页；provider / model 表单；新增流程（含预设）；刷新对比；测试；元数据解析 |
-| Phase 2 | 批量编辑；内置 provider 的模型调整；doctor；export；`models.json` 遮挡提示 |
+| Phase 1 | 数据模型、生效值计算、注册；底部面板两页；provider / model / 批量表单；新增流程（含预设）；刷新对比；测试；元数据解析（已完成） |
+| Phase 2 | 内置 provider 并列管理与 `models.json` 格式保留 `modelOverrides`（单模型 + 批量 + 目录刷新 + 活动模型同步 + `cost.tiers` 展示 + 扩展高级字段）；`models.json` 遮挡提示；`/provider doctor`；`/provider export`（已完成） |
 | Phase 3 | 余额查询（借鉴 pi-provider-hub）；HUD 联动（provider 测试失败时在 HUD 提示） |
 
 ## 6. 待定问题（请 review 时拍板）
