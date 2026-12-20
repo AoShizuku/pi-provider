@@ -10,7 +10,10 @@ import { afterEach, describe, expect, it } from "vitest";
 import { Controller, type RegistryLike, type SessionLike } from "./controller.js";
 import { loadModelsJson } from "./models-json.js";
 import { Store } from "./store.js";
+import { FormView } from "./ui/form.js";
+import { modelForm } from "./ui/model-form.js";
 import { openPanel } from "./ui/open.js";
+import { providerForm } from "./ui/provider-form.js";
 
 const SELECTED_BG = "\x1b[41m";
 const theme = {
@@ -359,6 +362,7 @@ describe("panel flows", () => {
 		const beforeText = mForm.render(120).join("\n");
 		expect(beforeText).toContain("gpt-6.3-astra (built-in)");
 		expect(beforeText).toContain(">272K");
+		expect(beforeText).toMatch(/^│   Tiers \(read-only\): /m);
 		// Focus order: ID (readonly) -> Name -> Context
 		press(mForm, TAB, TAB);
 		press(mForm, ...Array(6).fill(BACKSPACE));
@@ -444,5 +448,60 @@ describe("panel flows", () => {
 		expect(panel.render(120).at(-1)).toContain("/ search");
 		press(panel, "q");
 		await opened;
+	});
+
+	it("keeps label gaps, flush Cost rows, single blank line before Advanced, and full Compatibility labels", () => {
+		const { controller } = setup();
+		controller.saveProvider(
+			{ id: "ds", name: "DeepSeek", api: "anthropic-messages", baseUrl: "https://api.deepseek.com/anthropic", auth: { mode: "none" }, discovery: { mode: "manual" }, enabled: true },
+			[
+				{
+					id: "deepseek-flash",
+					visible: true,
+					origin: "manual",
+					patch: {
+						reasoning: true,
+						thinkingLevelMap: { off: "off", minimal: null, low: "low", medium: null, high: "high", xhigh: "xhigh", max: "max" },
+						cost: { input: 0.3, output: 1.2, cacheRead: 0.01, cacheWrite: 0 },
+					},
+				},
+			],
+		);
+		const entry = controller.provider("ds")!;
+		const state = entry.models[0]!;
+		const host = { requestRender: () => {}, terminal: { rows: 50 } };
+
+		const mForm = new FormView(host, theme, keybindings, modelForm(controller, entry, state, false, () => undefined), () => {});
+		const lines = mForm.render(120);
+		const thinkingLine = lines.find((line) => line.includes("Thinking levels"));
+		expect(thinkingLine).toMatch(/│   ▸ Thinking levels {2}off · minimal ✗/);
+
+		// Cost rows sit flush at col 2 alongside Limits / Capabilities fields.
+		const costHeadingIndex = lines.findIndex((line) => line.includes("Cost  $ / 1M tokens"));
+		expect(costHeadingIndex).toBeGreaterThan(0);
+		expect(lines[costHeadingIndex + 1]).toMatch(/^│   Input {2,}/);
+		expect(lines[costHeadingIndex + 2]).toMatch(/^│   Output {2,}/);
+		expect(lines[costHeadingIndex + 3]).toMatch(/^│   Cache read {2,}/);
+		expect(lines[costHeadingIndex + 4]).toMatch(/^│   Cache write {2,}/);
+
+		// Exactly one blank line separates Cost from Advanced.
+		const advIndex = lines.findIndex((line) => line.includes("▸ Advanced"));
+		expect(advIndex).toBe(costHeadingIndex + 6);
+		expect(lines[advIndex - 1]).toMatch(/^│ +│$/);
+		expect(lines[advIndex]).toMatch(/^│   ▸ Advanced {2,}headers · compat/);
+
+		// Expanding Compatibility in providerForm never truncates long indented labels or glues them to ‹ value ›.
+		const { models: _models, ...fields } = entry;
+		const pForm = new FormView(host, theme, keybindings, providerForm(controller, fields, "edit", () => undefined), () => {});
+		// Focus Compatibility (Name, ID, Protocol, Base URL, Auth, Bearer, Headers, Discovery, Enabled -> Compatibility).
+		for (let i = 0; i < 9; i++) press(pForm, TAB);
+		press(pForm, RIGHT);
+		// Move focus to Adaptive thinking (Cache on tools, Eager tool input, Adaptive thinking).
+		press(pForm, TAB, TAB, TAB);
+		const pLines = pForm.render(120);
+		const adaptiveLine = pLines.find((line) => line.includes("Adaptive thinking"));
+		expect(adaptiveLine).toBeDefined();
+		expect(adaptiveLine).toContain("  Adaptive thinking  ‹ auto ›");
+		expect(adaptiveLine).not.toContain("…");
 	});
 });

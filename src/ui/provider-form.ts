@@ -163,7 +163,8 @@ export function providerForm(
 			set: setAuth,
 		}),
 		new TextRow({
-			label: "  Key",
+			label: "Key",
+			depth: 1,
 			secret: true,
 			visible: () => draft.auth.mode === "literal",
 			get: () => authText.literal,
@@ -177,7 +178,8 @@ export function providerForm(
 			tag: (theme) => authTag(theme, draft.auth),
 		}),
 		new TextRow({
-			label: "  Env var",
+			label: "Env var",
+			depth: 1,
 			visible: () => draft.auth.mode === "env",
 			placeholder: "RELAY_API_KEY",
 			get: () => authText.env,
@@ -190,7 +192,8 @@ export function providerForm(
 			tag: (theme) => authTag(theme, draft.auth),
 		}),
 		new TextRow({
-			label: "  Command",
+			label: "Command",
+			depth: 1,
 			visible: () => draft.auth.mode === "command",
 			placeholder: "op read op://vault/relay/key",
 			get: () => authText.command,
@@ -228,7 +231,8 @@ export function providerForm(
 			},
 		}),
 		new TextRow({
-			label: "  Models path",
+			label: "Models path",
+			depth: 1,
 			visible: () => draft.discovery.mode === "endpoint",
 			placeholder: "auto: /models, then /v1/models",
 			get: () => (draft.discovery.mode === "endpoint" ? (draft.discovery.path ?? "") : ""),
@@ -238,7 +242,8 @@ export function providerForm(
 			},
 		}),
 		new TextRow({
-			label: "  Model IDs",
+			label: "Model IDs",
+			depth: 1,
 			visible: () => mode === "create" && draft.discovery.mode === "manual",
 			placeholder: "id-one id-two (spaces or commas)",
 			get: () => manualText,

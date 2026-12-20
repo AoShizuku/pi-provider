@@ -149,7 +149,7 @@ export function modelForm(controller: Controller, entry: ProviderEntry, state: M
 
 	const costRow = (key: CostKey): TextRow =>
 		new TextRow({
-			label: `  ${COST_LABEL[key]}`,
+			label: COST_LABEL[key],
 			get: () => String(eff().fields.cost[key]),
 			display: () => formatCost(eff().fields.cost[key]),
 			set: (text) => {
@@ -388,7 +388,7 @@ export function builtinModelForm(
 
 	const costRow = (key: CostKey): TextRow =>
 		new TextRow({
-			label: `  ${COST_LABEL[key]}`,
+			label: COST_LABEL[key],
 			get: () => String(eff().fields.cost[key]),
 			display: () => formatCost(eff().fields.cost[key]),
 			set: (text) => {
@@ -489,7 +489,7 @@ export function builtinModelForm(
 		...levelRows,
 		new HeadingRow("Cost  $ / 1M tokens"),
 		...COST_KEYS.map(costRow),
-		...(tiersNote ? [new NoteRow((theme) => theme.fg("dim", `  Tiers (read-only): ${tiersNote}`))] : []),
+		...(tiersNote ? [new NoteRow((theme) => theme.fg("dim", `Tiers (read-only): ${tiersNote}`))] : []),
 		new HeadingRow(""),
 		adv.section,
 		...adv.rows,
@@ -722,7 +722,7 @@ function sharedBatchRows(
 
 	const costRow = (key: CostKey): TextRow =>
 		new TextRow({
-			label: `  ${COST_LABEL[key]}`,
+			label: COST_LABEL[key],
 			get: () => {
 				const value = common((fields) => fields.cost[key]);
 				return value === undefined ? "" : String(value);

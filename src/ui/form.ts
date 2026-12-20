@@ -7,8 +7,16 @@ import { type Component, type Input, matchesKey, type TuiMouseEvent, truncateToW
 
 import { box, cursorBar, fit, follow, inputWith, isPasteStart, onSurface, printable } from "./common.js";
 
-const LABEL_WIDTH = 17;
+const MIN_LABEL_WIDTH = 14;
+const MAX_LABEL_WIDTH = 24;
+const LABEL_GAP = 2;
 const TAG_WIDTH = 16;
+
+function labelOf(row: Row): string {
+	const indent = "  ".repeat(row.depth ?? 0);
+	const marker = row instanceof SectionRow ? (row.expanded ? "▾ " : "▸ ") : "";
+	return `${indent}${marker}${row.label}`;
+}
 
 export interface Row {
 	readonly label: string;
@@ -31,6 +39,7 @@ export interface Row {
 	focus?(focused: boolean): void;
 }
 
+/** A section heading with a blank line above; an empty label renders only the blank line. */
 export class HeadingRow implements Row {
 	constructor(readonly label: string) {}
 	focusable(): boolean {
@@ -371,6 +380,11 @@ export class FormView implements Component {
 		if (width < 20) return [];
 		const inner = width - 4;
 		const rows = this.shown();
+		const longestLabel = this.options.rows.reduce(
+			(max, row) => (row instanceof HeadingRow || row instanceof NoteRow ? max : Math.max(max, visibleWidth(labelOf(row)))),
+			0,
+		);
+		const labelWidth = Math.min(Math.max(MIN_LABEL_WIDTH, Math.min(MAX_LABEL_WIDTH, longestLabel)), Math.max(10, Math.floor(inner / 3)));
 		const lines: string[] = [];
 		let focusLine = 0;
 		rows.forEach((row, index) => {
@@ -378,23 +392,21 @@ export class FormView implements Component {
 			if (focused) focusLine = lines.length;
 			if (row instanceof HeadingRow) {
 				if (lines.length > 0) lines.push("");
-				lines.push(`  ${theme.bold(row.label)}`);
+				if (row.label) lines.push(`  ${theme.bold(row.label)}`);
 				return;
 			}
 			if (row instanceof NoteRow) {
 				lines.push(`  ${row.render(theme, Math.max(4, inner - 2))}`);
 				return;
 			}
-			const indent = "  ".repeat(row.depth ?? 0);
-			const marker = row instanceof SectionRow ? (row.expanded ? "▾ " : "▸ ") : "";
-			const labelText = `${indent}${marker}${row.label}`;
+			const labelText = labelOf(row);
 			const error = row.error?.();
 			const tag = error ? theme.fg("error", error) : (row.tag?.(theme) ?? "");
 			const tagWidth = error ? Math.min(Math.max(TAG_WIDTH, visibleWidth(tag)), Math.floor(inner / 2)) : TAG_WIDTH;
-			const valueWidth = Math.max(4, inner - 2 - LABEL_WIDTH - tagWidth - 1);
-			const label = error ? theme.fg("error", fit(labelText, LABEL_WIDTH)) : focused ? fit(labelText, LABEL_WIDTH) : theme.fg("muted", fit(labelText, LABEL_WIDTH));
+			const valueWidth = Math.max(4, inner - 2 - labelWidth - LABEL_GAP - tagWidth - 1);
+			const label = error ? theme.fg("error", fit(labelText, labelWidth)) : focused ? fit(labelText, labelWidth) : theme.fg("muted", fit(labelText, labelWidth));
 			const value = fit(row.render(theme, valueWidth, focused), valueWidth);
-			const line = `${cursorBar(theme, focused)}${label}${value} ${fit(tag, tagWidth)}`;
+			const line = `${cursorBar(theme, focused)}${label}${" ".repeat(LABEL_GAP)}${value} ${fit(tag, tagWidth)}`;
 			lines.push(focused ? onSurface(theme, line, inner) : line);
 		});
 
