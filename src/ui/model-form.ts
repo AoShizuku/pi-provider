@@ -555,10 +555,14 @@ class LevelRow implements Row {
 		else this.setValue(state === "unsupported" ? null : value);
 	}
 
+	hasChevron(focused: boolean): boolean {
+		return focused;
+	}
+
 	render(theme: Theme, width: number, focused: boolean): string {
 		const { state, value } = this.state();
 		const label = state === "default" ? "provider default" : state === "unsupported" ? "unsupported" : "value";
-		const choice = focused ? `${theme.fg("accent", "‹")} ${label} ${theme.fg("accent", "›")}` : `  ${label}`;
+		const choice = focused ? `${label} ${theme.fg("accent", "›")}` : label;
 		const shown = state === "value" ? `  "${value}"${focused ? theme.inverse(" ") : ""}` : "";
 		return truncateToWidth(choice + shown, width, "…");
 	}

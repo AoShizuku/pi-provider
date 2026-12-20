@@ -450,7 +450,7 @@ describe("panel flows", () => {
 		await opened;
 	});
 
-	it("keeps label gaps, flush Cost rows, single blank line before Advanced, and full Compatibility labels", () => {
+	it("aligns value columns across text, choice and section rows, keeps Cost flush, and preserves long labels", () => {
 		const { controller } = setup();
 		controller.saveProvider(
 			{ id: "ds", name: "DeepSeek", api: "anthropic-messages", baseUrl: "https://api.deepseek.com/anthropic", auth: { mode: "none" }, discovery: { mode: "manual" }, enabled: true },
@@ -470,25 +470,53 @@ describe("panel flows", () => {
 		const entry = controller.provider("ds")!;
 		const state = entry.models[0]!;
 		const host = { requestRender: () => {}, terminal: { rows: 50 } };
+		const plain = (line: string) => line.replace(/\x1b\[[0-9;]*m/g, "");
+		const colOf = (rows: string[], match: string, token: string): number => {
+			const line = rows.find((item) => item.includes(match));
+			expect(line, `missing row matching ${match}`).toBeDefined();
+			return plain(line!).indexOf(token);
+		};
 
 		const mForm = new FormView(host, theme, keybindings, modelForm(controller, entry, state, false, () => undefined), () => {});
 		const lines = mForm.render(120);
 		const thinkingLine = lines.find((line) => line.includes("Thinking levels"));
-		expect(thinkingLine).toMatch(/│   ▸ Thinking levels {2}off · minimal ✗/);
+		expect(thinkingLine).toMatch(/│   ▸ Thinking levels {3}off · minimal ✗/);
+
+		// TextRow, ChoiceRow and SectionRow all start their value text at the exact same column.
+		const valueCol = colOf(lines, "Context", "128000");
+		expect(colOf(lines, "Reasoning", "yes")).toBe(valueCol);
+		expect(colOf(lines, "Thinking levels", "off · minimal ✗")).toBe(valueCol);
+		expect(colOf(lines, "0.30", "0.30")).toBe(valueCol);
+		expect(colOf(lines, "▸ Advanced", "headers · compat")).toBe(valueCol);
+
+		// Focusing Reasoning puts ‹ in the 2-cell slot to the left without shifting `yes`.
+		// Focus order: ID -> Name -> Visible -> Metadata -> Lookup as -> Context -> Max output -> Input -> Reasoning.
+		for (let i = 0; i < 8; i++) press(mForm, TAB);
+		const focusedLines = mForm.render(120);
+		const focusedReasoning = plain(focusedLines.find((line) => line.includes("Reasoning")) ?? "");
+		expect(focusedReasoning).toContain("‹ yes ›");
+		expect(focusedReasoning.indexOf("yes")).toBe(valueCol);
+
+		// Expanding Thinking levels and focusing a LevelRow keeps its value aligned too.
+		press(mForm, TAB, RIGHT, TAB);
+		const expandedLines = mForm.render(120);
+		const focusedOff = expandedLines.map(plain).find((line) => line.startsWith("│ ▎   off ")) ?? "";
+		expect(focusedOff).toContain("‹ value ›");
+		expect(focusedOff.indexOf("value")).toBe(valueCol);
 
 		// Cost rows sit flush at col 2 alongside Limits / Capabilities fields.
 		const costHeadingIndex = lines.findIndex((line) => line.includes("Cost  $ / 1M tokens"));
 		expect(costHeadingIndex).toBeGreaterThan(0);
-		expect(lines[costHeadingIndex + 1]).toMatch(/^│   Input {2,}/);
-		expect(lines[costHeadingIndex + 2]).toMatch(/^│   Output {2,}/);
-		expect(lines[costHeadingIndex + 3]).toMatch(/^│   Cache read {2,}/);
-		expect(lines[costHeadingIndex + 4]).toMatch(/^│   Cache write {2,}/);
+		expect(lines[costHeadingIndex + 1]).toMatch(/^│   Input {3,}/);
+		expect(lines[costHeadingIndex + 2]).toMatch(/^│   Output {3,}/);
+		expect(lines[costHeadingIndex + 3]).toMatch(/^│   Cache read {3,}/);
+		expect(lines[costHeadingIndex + 4]).toMatch(/^│   Cache write {3,}/);
 
 		// Exactly one blank line separates Cost from Advanced.
 		const advIndex = lines.findIndex((line) => line.includes("▸ Advanced"));
 		expect(advIndex).toBe(costHeadingIndex + 6);
 		expect(lines[advIndex - 1]).toMatch(/^│ +│$/);
-		expect(lines[advIndex]).toMatch(/^│   ▸ Advanced {2,}headers · compat/);
+		expect(lines[advIndex]).toMatch(/^│   ▸ Advanced {3,}headers · compat/);
 
 		// Expanding Compatibility in providerForm never truncates long indented labels or glues them to ‹ value ›.
 		const { models: _models, ...fields } = entry;
@@ -501,7 +529,8 @@ describe("panel flows", () => {
 		const pLines = pForm.render(120);
 		const adaptiveLine = pLines.find((line) => line.includes("Adaptive thinking"));
 		expect(adaptiveLine).toBeDefined();
-		expect(adaptiveLine).toContain("  Adaptive thinking  ‹ auto ›");
+		expect(plain(adaptiveLine!)).toContain("  Adaptive thinking ‹ auto ›");
 		expect(adaptiveLine).not.toContain("…");
+		expect(colOf(pLines, "Adaptive thinking", "auto")).toBe(colOf(pLines, "Cache on tools", "auto"));
 	});
 });

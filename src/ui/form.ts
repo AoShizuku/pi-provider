@@ -9,7 +9,9 @@ import { box, cursorBar, fit, follow, inputWith, isPasteStart, onSurface, printa
 
 const MIN_LABEL_WIDTH = 14;
 const MAX_LABEL_WIDTH = 24;
-const LABEL_GAP = 2;
+/** 1-space gap after the label plus a 2-cell slot reserved for the left choice chevron (`‹ `). */
+const LABEL_GAP = 1;
+const CHEVRON_SLOT = 2;
 const TAG_WIDTH = 16;
 
 function labelOf(row: Row): string {
@@ -25,6 +27,8 @@ export interface Row {
 	readonly parent?: SectionRow;
 	visible?(): boolean;
 	focusable(): boolean;
+	/** True when focused and the row shows `‹ value ›`: the form draws `‹ ` in the slot before the value. */
+	hasChevron?(focused: boolean): boolean;
 	/** The value area. */
 	render(theme: Theme, width: number, focused: boolean): string;
 	/** Right column: where the value came from. Already styled. */
@@ -219,11 +223,15 @@ export class ChoiceRow<T> implements Row {
 		return true;
 	}
 
+	hasChevron(focused: boolean): boolean {
+		return focused && !this.options.readonly?.();
+	}
+
 	render(theme: Theme, width: number, focused: boolean): string {
 		const current = this.options.options().find((option) => Object.is(option.value, this.options.get()) || JSON.stringify(option.value) === JSON.stringify(this.options.get()));
 		const label = current?.label ?? String(this.options.get());
 		const note = this.options.note?.();
-		const text = focused && !this.options.readonly?.() ? `${theme.fg("accent", "‹")} ${label} ${theme.fg("accent", "›")}` : `  ${label}`;
+		const text = this.hasChevron(focused) ? `${label} ${theme.fg("accent", "›")}` : label;
 		const styled = this.options.readonly?.() ? theme.fg("dim", text) : text;
 		return truncateToWidth(styled + (note ? theme.fg("dim", `  ${note}`) : ""), width, "…");
 	}
@@ -403,10 +411,11 @@ export class FormView implements Component {
 			const error = row.error?.();
 			const tag = error ? theme.fg("error", error) : (row.tag?.(theme) ?? "");
 			const tagWidth = error ? Math.min(Math.max(TAG_WIDTH, visibleWidth(tag)), Math.floor(inner / 2)) : TAG_WIDTH;
-			const valueWidth = Math.max(4, inner - 2 - labelWidth - LABEL_GAP - tagWidth - 1);
+			const prefix = row.hasChevron?.(focused) ? `${theme.fg("accent", "‹")} ` : " ".repeat(CHEVRON_SLOT);
+			const valueWidth = Math.max(4, inner - 2 - labelWidth - LABEL_GAP - CHEVRON_SLOT - tagWidth - 1);
 			const label = error ? theme.fg("error", fit(labelText, labelWidth)) : focused ? fit(labelText, labelWidth) : theme.fg("muted", fit(labelText, labelWidth));
 			const value = fit(row.render(theme, valueWidth, focused), valueWidth);
-			const line = `${cursorBar(theme, focused)}${label}${" ".repeat(LABEL_GAP)}${value} ${fit(tag, tagWidth)}`;
+			const line = `${cursorBar(theme, focused)}${label}${" ".repeat(LABEL_GAP)}${prefix}${value} ${fit(tag, tagWidth)}`;
 			lines.push(focused ? onSurface(theme, line, inner) : line);
 		});
 
