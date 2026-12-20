@@ -408,4 +408,41 @@ describe("panel flows", () => {
 		press(panel, "\x1b");
 		await opened;
 	});
+
+	it("searches models with / or 、, clears the kept filter on esc before closing, and closes directly on q", async () => {
+		const { controller } = setup();
+		controller.saveProvider(
+			{ id: "relay", name: "Relay", api: "anthropic-messages", baseUrl: "https://relay.example/v1", auth: { mode: "none" }, discovery: { mode: "manual" }, enabled: true },
+			[
+				{ id: "claude-opus-4-1", visible: true, origin: "manual", patch: {} },
+				{ id: "mystery-model", visible: true, origin: "manual", patch: {} },
+			],
+		);
+		const ui = fakeUi();
+		const opened = openPanel(ui.ctx, controller, { tab: "models" });
+		const panel = ui.top();
+		cleanups.push(() => panel.dispose?.());
+
+		press(panel, "/");
+		type(panel, "mystery");
+		expect(panel.render(120).join("\n")).toContain("1/2 models");
+		expect(panel.render(120).join("\n")).toContain("mystery-model");
+		expect(panel.render(120).join("\n")).not.toContain("claude-opus-4-1");
+		press(panel, ENTER);
+		expect(panel.render(120).at(-1)).toContain('/ search "mystery"');
+		expect(panel.render(120).at(-1)).toContain("esc clear");
+
+		// First esc clears the kept search filter without closing the panel.
+		press(panel, "\x1b");
+		expect(ui.calls[0]?.settled).toBe(false);
+		expect(panel.render(120).join("\n")).toContain("claude-opus-4-1");
+
+		// Chinese punctuation 、 also opens search; empty backspace leaves search; q closes directly.
+		press(panel, "、");
+		expect(panel.render(120).at(-1)).toContain("enter keep · esc clear");
+		press(panel, BACKSPACE);
+		expect(panel.render(120).at(-1)).toContain("/ search");
+		press(panel, "q");
+		await opened;
+	});
 });

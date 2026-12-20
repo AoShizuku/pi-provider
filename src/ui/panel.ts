@@ -8,7 +8,7 @@ import { describeAuth } from "../auth.js";
 import type { BuiltinModelView, BuiltinProviderView, Controller, CustomProviderView, ManagedProvider } from "../controller.js";
 import { effective, effectiveBuiltin, formatCost, formatTokens, isEdited, isUnsourced } from "../resolve.js";
 import type { ModelState } from "../types.js";
-import { col, Confirm, cursorBar, fit, follow, inputLabel, onSurface, printable, titledRule } from "./common.js";
+import { col, Confirm, cursorBar, fit, follow, inputLabel, onSurface, pasted, printable, titledRule } from "./common.js";
 
 export type Tab = "providers" | "models";
 
@@ -169,7 +169,7 @@ export class Panel implements Component {
 		}
 		lines.push("");
 		lines.push(...(this.tab === "providers" ? this.renderProviders(width) : this.renderModels(width)));
-		lines.push("", this.hint());
+		lines.push("", this.hint(width));
 		return lines.map((line) => truncateToWidth(line, width, "…"));
 	}
 
@@ -183,7 +183,11 @@ export class Panel implements Component {
 		else {
 			const providers = this.providers();
 			const totalModels = providers.reduce((sum, entry) => sum + entry.models.length, 0);
-			const models = `${totalModels} models`;
+			const shownModels =
+				this.tab === "models" && this.query
+					? this.modelLines().filter((line) => line.kind === "builtin" || line.model !== undefined).length
+					: totalModels;
+			const models = this.tab === "models" && this.query ? `${shownModels}/${totalModels} models` : `${totalModels} models`;
 			const full =
 				this.tab === "models"
 					? `${FILTER_LABEL[this.filter]} · ${models}${this.marks.size ? ` · ${this.marks.size} marked` : ""}`
@@ -488,25 +492,31 @@ export class Panel implements Component {
 		return selected ? onSurface(theme, line, width, armed) : line;
 	}
 
-	private hint(): string {
+	private hint(width: number): string {
 		const { theme } = this;
 		const armedText = this.armedText();
 		if (armedText) return theme.fg("error", armedText);
 		if (this.searching) return `${theme.fg("dim", "search")} ${this.query}${theme.inverse(" ")}${theme.fg("dim", "  enter keep · esc clear")}`;
 		const toggleBuiltIn = this.showAllBuiltin ? "b active built-in" : "b all built-in";
+		let parts: string[];
 		if (this.tab === "providers") {
 			const selected = this.providers()[this.pSel];
-			if (selected?.kind === "builtin") {
-				return theme.fg("dim", `tab models · enter open · a add · e view · t test · r refresh · x reset · ${toggleBuiltIn} · esc close`);
-			}
-			return theme.fg("dim", `tab models · enter open · a add · e edit · t test · r refresh · space on/off · x delete · ${toggleBuiltIn} · esc close`);
+			parts =
+				selected?.kind === "builtin"
+					? ["tab models", "enter open", "a add", "e view", "t test", "r refresh", "x reset", toggleBuiltIn, "esc close"]
+					: ["tab models", "enter open", "a add", "e edit", "t test", "r refresh", "space on/off", "x delete", toggleBuiltIn, "esc close"];
+		} else {
+			const line = this.modelLines()[this.mSel];
+			const search = this.query ? `/ search "${truncateToWidth(this.query, 24, "…")}"` : "/ search";
+			const esc = this.marks.size > 0 || this.query ? "esc clear" : "esc close";
+			parts =
+				line?.kind === "builtin"
+					? ["tab providers", "enter edit", "space mark", "t test", search, "f filter", "[ ] chapter", "x reset", esc]
+					: ["tab providers", "enter edit", "space mark", "h hide", "a add", "t test", search, "f filter", "[ ] chapter", "x delete", esc];
 		}
-		const line = this.modelLines()[this.mSel];
-		const search = this.query ? `/ search "${this.query}"` : "/ search";
-		if (line?.kind === "builtin") {
-			return theme.fg("dim", `tab providers · enter edit · space mark · t test · ${search} · f filter · [ ] chapter · x reset · esc`);
-		}
-		return theme.fg("dim", `tab providers · enter edit · space mark · h hide · a add · t test · ${search} · f filter · [ ] chapter · x delete · esc`);
+		// Narrow: drop keys from the front, so the way out (esc) stays readable.
+		while (parts.length > 1 && visibleWidth(parts.join(" · ")) > width) parts.shift();
+		return theme.fg("dim", parts.join(" · "));
 	}
 
 	private armedText(): string | undefined {
@@ -547,13 +557,20 @@ export class Panel implements Component {
 			this.host.requestRender();
 			return;
 		}
-		if (armed && data !== "x" && !kb.matches(data, "tui.select.up") && !kb.matches(data, "tui.select.down")) {
+		const char = printable(data);
+		if (armed && char !== "x" && !kb.matches(data, "tui.select.up") && !kb.matches(data, "tui.select.down")) {
 			this.host.requestRender();
 			return;
 		}
-		if (kb.matches(data, "tui.select.cancel") || data === "q") {
+		if (kb.matches(data, "tui.select.cancel")) {
 			if (this.tab === "models" && this.marks.size > 0) this.clearMarks();
-			else return this.close();
+			else if (this.tab === "models" && this.query) {
+				this.query = "";
+				this.mSel = 0;
+				this.mTop = 0;
+			} else return this.close();
+		} else if (char === "q") {
+			return this.close();
 		} else if (matchesKey(data, "tab")) {
 			this.switchTab();
 		} else if (this.tab === "providers") {
@@ -579,22 +596,33 @@ export class Panel implements Component {
 
 	private handleSearch(data: string): void {
 		const kb = this.keys;
+		const lines = this.modelLines();
 		if (kb.matches(data, "tui.select.cancel")) {
 			this.query = "";
 			this.searching = false;
+			this.mSel = 0;
+			this.mTop = 0;
 		} else if (kb.matches(data, "tui.select.confirm")) {
 			this.searching = false;
 		} else if (matchesKey(data, "backspace")) {
-			if (this.query) this.query = this.query.slice(0, -1);
-			else this.searching = false;
+			if (this.query) {
+				this.query = [...this.query].slice(0, -1).join("");
+				this.mSel = 0;
+				this.mTop = 0;
+			} else this.searching = false;
 		} else if (kb.matches(data, "tui.select.up")) {
 			this.mSel = Math.max(0, this.mSel - 1);
 		} else if (kb.matches(data, "tui.select.down")) {
-			this.mSel = this.mSel + 1;
+			this.mSel = Math.min(Math.max(0, lines.length - 1), this.mSel + 1);
+		} else if (matchesKey(data, "pageUp")) {
+			this.mSel = Math.max(0, this.mSel - this.panelBody());
+		} else if (matchesKey(data, "pageDown")) {
+			this.mSel = Math.min(Math.max(0, lines.length - 1), this.mSel + this.panelBody());
 		} else {
-			const char = printable(data);
-			if (char === undefined) return;
-			this.query += char;
+			const paste = pasted(data);
+			const text = paste !== undefined ? paste.replace(/\s+/g, " ") : printable(data);
+			if (!text) return;
+			this.query += text;
 			this.mSel = 0;
 			this.mTop = 0;
 		}
@@ -661,7 +689,7 @@ export class Panel implements Component {
 		else if (matchesKey(data, "home")) this.mSel = 0;
 		else if (matchesKey(data, "end")) this.mSel = Math.max(0, lines.length - 1);
 		else if (data === "[" || data === "]") this.jumpChapter(lines, data === "]" ? 1 : -1);
-		else if (data === "/") this.searching = true;
+		else if (data === "/" || data === "、" || printable(data) === "/" || printable(data) === "、") this.searching = true;
 		else if (data === "b") {
 			this.showAllBuiltin = !this.showAllBuiltin;
 			this.mSel = 0;
