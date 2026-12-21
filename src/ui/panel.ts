@@ -109,7 +109,14 @@ export class Panel implements Component {
 	}
 
 	private passesCustom(provider: CustomProviderView, model: ModelState, query: string): boolean {
-		if (query && !model.id.toLowerCase().includes(query) && !provider.id.toLowerCase().includes(query)) return false;
+		if (
+			query &&
+			!model.id.toLowerCase().includes(query) &&
+			!provider.id.toLowerCase().includes(query) &&
+			!(model.patch.label?.toLowerCase().includes(query) ?? false)
+		) {
+			return false;
+		}
 		switch (this.filter) {
 			case "all":
 				return true;

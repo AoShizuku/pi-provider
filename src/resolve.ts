@@ -179,7 +179,11 @@ export function prunePatch(model: ModelState, meta: MetaSnapshot | undefined): M
 		const value = patch[key];
 		if (value && Object.keys(value).length === 0) delete patch[key];
 	}
-	return cleanOverride(patch) ?? {};
+	const cleaned: ModelPatch = cleanOverride(patch) ?? {};
+	const label = patch.label?.trim();
+	if (label) cleaned.label = label;
+	if (patch.rank !== undefined && Number.isFinite(patch.rank) && patch.rank !== 0) cleaned.rank = patch.rank;
+	return cleaned;
 }
 
 /** Drop built-in override keys that match the un-overridden catalog base (pi merges thinkingLevelMap / cost per key). */
@@ -243,6 +247,8 @@ export function providerConfig(entry: ProviderEntry, metaOf: (modelId: string) =
 				maxTokens: fields.maxTokens,
 			};
 			if (fields.reasoning && fields.thinkingLevelMap) config.thinkingLevelMap = fields.thinkingLevelMap as ChatModelConfig["thinkingLevelMap"];
+			if (model.patch.rank !== undefined && Number.isFinite(model.patch.rank)) config.rank = model.patch.rank;
+			if (model.patch.label) config.label = model.patch.label;
 			if (compat) (config as { compat?: unknown }).compat = compat;
 			if (model.patch.headers) config.headers = model.patch.headers;
 			if (model.patch.samplingParams) (config as { samplingParams?: Record<string, unknown> }).samplingParams = model.patch.samplingParams;

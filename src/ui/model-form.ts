@@ -260,6 +260,42 @@ export function modelForm(controller: Controller, entry: ProviderEntry, state: M
 				delete patch.name;
 			},
 		}),
+		new TextRow({
+			label: "Label",
+			placeholder: "short note in /model",
+			get: () => patch.label ?? "",
+			set: (text) => {
+				const trimmed = text.trim();
+				if (trimmed) patch.label = trimmed;
+				else delete patch.label;
+				return undefined;
+			},
+			tag: (theme) => (patch.label ? originTag(theme, "edited") : ""),
+			reset: () => {
+				delete patch.label;
+			},
+		}),
+		new TextRow({
+			label: "Rank",
+			placeholder: "0 (lower sorts first)",
+			get: () => (patch.rank === undefined ? "" : String(patch.rank)),
+			set: (text) => {
+				const trimmed = text.trim();
+				if (!trimmed) {
+					delete patch.rank;
+					return undefined;
+				}
+				const value = Number(trimmed);
+				if (!Number.isFinite(value)) return "a number, e.g. -1 or 1";
+				if (value === 0) delete patch.rank;
+				else patch.rank = value;
+				return undefined;
+			},
+			tag: (theme) => (patch.rank !== undefined ? originTag(theme, "edited") : ""),
+			reset: () => {
+				delete patch.rank;
+			},
+		}),
 		new ChoiceRow<boolean>({
 			label: "Visible",
 			options: () => [

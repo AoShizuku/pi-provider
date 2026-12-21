@@ -8,6 +8,7 @@ import { escapeLiteral, resolveAuth, resolveValue, toPiApiKey } from "./auth.js"
 import { discoverModels, extractIds, modelListUrls } from "./discover.js";
 import { MetaIndex, normalizeId, type PiModelLike, pickAuto, resolveMeta } from "./metadata.js";
 import { npmToApi, parseModelsDev, presetsFrom } from "./models-dev.js";
+import { cleanOverride } from "./models-json.js";
 import { effective, formatTokens, parseTokens, providerConfig, prunePatch } from "./resolve.js";
 import { checkConfig, Store } from "./store.js";
 import type { ModelState, ProviderEntry } from "./types.js";
@@ -226,5 +227,30 @@ describe("store", () => {
 			["a", "changed"],
 			["b", "n"],
 		]);
+	});
+});
+
+describe("custom model rank and label", () => {
+	it("prunes default rank/blank label, forwards non-default values to registerProvider, and keeps them out of models.json overrides", () => {
+		expect(prunePatch({ id: "m1", visible: true, origin: "manual", patch: { rank: 0, label: "   " } }, undefined)).toEqual({});
+		expect(prunePatch({ id: "m1", visible: true, origin: "manual", patch: { rank: -1, label: " fast " } }, undefined)).toEqual({
+			rank: -1,
+			label: "fast",
+		});
+
+		const entry: ProviderEntry = {
+			id: "relay",
+			name: "Relay",
+			api: "openai-completions",
+			baseUrl: "https://relay.example/v1",
+			auth: { mode: "none" },
+			discovery: { mode: "manual" },
+			enabled: true,
+			models: [{ id: "m1", visible: true, origin: "manual", patch: { rank: -1, label: "fast" } }],
+		};
+		const config = providerConfig(entry, () => undefined);
+		expect(config?.models?.[0]).toMatchObject({ id: "m1", rank: -1, label: "fast" });
+		// Built-in models.json overrides do not accept rank/label.
+		expect(cleanOverride({ contextWindow: 64000, rank: -1, label: "fast" } as never)).toEqual({ contextWindow: 64000 });
 	});
 });

@@ -2,7 +2,7 @@
 // an accent bar plus the theme's selection surface; destructive keys need a second press; overlays are boxes.
 
 import type { Theme, ThemeColor } from "@earendil-works/pi-coding-agent";
-import { decodeKittyPrintable, Input, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { decodePrintableKey, Input, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 
 import type { Origin } from "../resolve.js";
 
@@ -72,10 +72,10 @@ export function box(theme: Theme, width: number, title: string, body: readonly s
 	return [truncateToWidth(top, width, ""), ...body.map(row), row(hint), border(`╰${"─".repeat(Math.max(0, width - 2))}╯`)];
 }
 
-/** A single printable character typed (plain or Kitty CSI-u), or undefined for control keys. */
+/** A single printable character typed (plain, Kitty CSI-u or xterm modifyOtherKeys), or undefined for control keys. */
 export function printable(data: string): string | undefined {
-	const kitty = decodeKittyPrintable(data);
-	if (kitty !== undefined) return kitty;
+	const decoded = decodePrintableKey(data);
+	if (decoded !== undefined) return decoded;
 	if (data.length === 0 || data.startsWith("\x1b")) return undefined;
 	// A plain character, possibly one multi-unit grapheme.
 	return [...data].every((char) => char >= " " && char !== "\x7f") ? data : undefined;
@@ -96,11 +96,10 @@ export function pasted(data: string): string | undefined {
 	return data.slice(start + PASTE_START.length, end < 0 ? undefined : end);
 }
 
-/** A pi-tui Input with the cursor placed at the end of `value`. */
+/** A pi-tui Input prefilled with `value` (setValue places the cursor at the end). */
 export function inputWith(value: string): Input {
 	const input = new Input();
 	input.setValue(value);
-	(input as unknown as { cursor: number }).cursor = value.length;
 	return input;
 }
 

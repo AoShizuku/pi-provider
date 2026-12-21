@@ -161,11 +161,11 @@ describe("panel flows", () => {
 		expect(panelLines[0]).toMatch(/^─ Providers {2}Models ─+ .+ ─$/);
 		expect(panelLines.some((line) => /^─ relay ─+ .+ · \d+\/2 ─$/.test(line))).toBe(true);
 
-		// Enter on the first model → model form; Tab to Context (ID, Name, Visible, Metadata, Lookup as, Context).
+		// Enter on the first model → model form; Tab to Context (ID, Name, Label, Rank, Visible, Metadata, Lookup as, Context).
 		press(panel, ENTER);
 		await flush();
 		const modelForm = ui.top();
-		press(modelForm, TAB, TAB, TAB, TAB, TAB);
+		press(modelForm, TAB, TAB, TAB, TAB, TAB, TAB, TAB);
 		press(modelForm, ...Array(6).fill(BACKSPACE));
 		type(modelForm, "64k");
 		expect(modelForm.render(120).join("\n")).toContain("edited");
@@ -490,8 +490,8 @@ describe("panel flows", () => {
 		expect(colOf(lines, "▸ Advanced", "headers · compat")).toBe(valueCol);
 
 		// Focusing Reasoning puts ‹ in the 2-cell slot to the left without shifting `yes`.
-		// Focus order: ID -> Name -> Visible -> Metadata -> Lookup as -> Context -> Max output -> Input -> Reasoning.
-		for (let i = 0; i < 8; i++) press(mForm, TAB);
+		// Focus order: ID -> Name -> Label -> Rank -> Visible -> Metadata -> Lookup as -> Context -> Max output -> Input -> Reasoning.
+		for (let i = 0; i < 10; i++) press(mForm, TAB);
 		const focusedLines = mForm.render(120);
 		const focusedReasoning = plain(focusedLines.find((line) => line.includes("Reasoning")) ?? "");
 		expect(focusedReasoning).toContain("‹ yes ›");
@@ -532,5 +532,46 @@ describe("panel flows", () => {
 		expect(plain(adaptiveLine!)).toContain("  Adaptive thinking ‹ auto ›");
 		expect(adaptiveLine).not.toContain("…");
 		expect(colOf(pLines, "Adaptive thinking", "auto")).toBe(colOf(pLines, "Cache on tools", "auto"));
+	});
+
+	it("edits rank and label on custom models, registers them, searches by label, and accepts modifyOtherKeys", async () => {
+		const { controller, registered } = setup();
+		controller.saveProvider(
+			{ id: "relay", name: "Relay", api: "anthropic-messages", baseUrl: "https://relay.example/v1", auth: { mode: "none" }, discovery: { mode: "manual" }, enabled: true },
+			[
+				{ id: "claude-opus-4-1", visible: true, origin: "manual", patch: {} },
+				{ id: "backup-model", visible: true, origin: "manual", patch: {} },
+			],
+		);
+		const ui = fakeUi();
+		const opened = openPanel(ui.ctx, controller, { tab: "models" });
+		const panel = ui.top();
+		cleanups.push(() => panel.dispose?.());
+
+		// Edit claude-opus-4-1: ID -> Name -> Label -> Rank.
+		press(panel, ENTER);
+		await flush();
+		const form = ui.top();
+		press(form, TAB, TAB);
+		type(form, "primary");
+		press(form, TAB);
+		type(form, "-2");
+		press(form, CTRL_S);
+		await flush();
+
+		expect(controller.provider("relay")?.models[0]?.patch).toEqual({ label: "primary", rank: -2 });
+		expect(registered.get("relay")?.models?.[0]).toMatchObject({ id: "claude-opus-4-1", label: "primary", rank: -2 });
+
+		// Search matches label and decodes xterm modifyOtherKeys shifted letters (Shift+P = \x1b[27;2;80~).
+		press(panel, "/");
+		press(panel, "\x1b[27;2;80~");
+		type(panel, "rimary");
+		const filtered = panel.render(120).join("\n");
+		expect(filtered).toContain("search Primary");
+		expect(filtered).toContain("claude-opus-4-1");
+		expect(filtered).not.toContain("backup-model");
+
+		press(panel, "\x1b", "\x1b");
+		await opened;
 	});
 });

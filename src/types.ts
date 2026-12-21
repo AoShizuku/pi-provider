@@ -45,8 +45,8 @@ export interface ModelFields {
 	cost: Cost;
 }
 
-/** What the user changed on one model (custom patch or built-in modelOverrides). Only keys present here are written. */
-export interface ModelPatch {
+/** What the user overrides on one model in models.json modelOverrides. Only keys present here are written. */
+export interface ModelOverride {
 	name?: string;
 	contextWindow?: number;
 	maxTokens?: number;
@@ -62,7 +62,13 @@ export interface ModelPatch {
 	samplingParamsByThinkingLevel?: SamplingByLevel;
 }
 
-export type ModelOverride = ModelPatch;
+/** What the user changed on one custom model in config.json. Adds pi registerProvider-only fields (`rank`, `label`). */
+export interface ModelPatch extends ModelOverride {
+	/** Place among similar matches in /model and fuzzy lookups (lower sorts first; unset is 0). */
+	rank?: number;
+	/** Short note shown next to the model in /model and matched in search. */
+	label?: string;
+}
 
 export type SourceKind = "pi" | "models.dev";
 export interface SourceRef {
