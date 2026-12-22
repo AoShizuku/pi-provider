@@ -20,6 +20,8 @@ export interface ModelsJsonProviderInfo {
 	authHeader?: boolean;
 	models?: unknown[];
 	modelOverrides?: Record<string, ModelOverride>;
+	imageModelOverrides?: Record<string, unknown>;
+	classifierModelOverrides?: Record<string, unknown>;
 	keys: string[];
 }
 
@@ -109,6 +111,8 @@ function extractProviders(root: Record<string, unknown>): { providers: Record<st
 			}
 			info.modelOverrides = overrides;
 		}
+		if (isObject(raw.imageModelOverrides)) info.imageModelOverrides = structuredClone(raw.imageModelOverrides);
+		if (isObject(raw.classifierModelOverrides)) info.classifierModelOverrides = structuredClone(raw.classifierModelOverrides);
 		providers[id] = info;
 	}
 	return { providers };
@@ -269,6 +273,10 @@ export function validateModelOverride(override: unknown): string | undefined {
 	return undefined;
 }
 
+function hasNonEmptyObject(value: unknown): boolean {
+	return isObject(value) && Object.keys(value).length > 0;
+}
+
 /** Match pi's applyModelsJson directive check: a provider object without any of these fails composition. */
 function hasProviderDirective(provider: Record<string, unknown>, hasOverrides: boolean): boolean {
 	return (
@@ -277,6 +285,8 @@ function hasProviderDirective(provider: Record<string, unknown>, hasOverrides: b
 		Boolean(provider.headers) ||
 		Boolean(provider.compat) ||
 		hasOverrides ||
+		hasNonEmptyObject(provider.imageModelOverrides) ||
+		hasNonEmptyObject(provider.classifierModelOverrides) ||
 		Boolean(provider.apiKey) ||
 		Boolean(provider.oauth) ||
 		provider.authHeader !== undefined

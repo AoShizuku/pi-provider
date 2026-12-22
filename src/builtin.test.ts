@@ -104,6 +104,46 @@ describe("models.json format-preserving store", () => {
 		expect(snap.providers.anthropic?.baseUrl).toBe("https://proxy.example");
 		expect(snap.providers.anthropic?.modelOverrides).toBeUndefined();
 
+		// When imageModelOverrides or classifierModelOverrides are present (pi 1.11+), clearing chat modelOverrides
+		// keeps them as valid directive keys and deletes only modelOverrides.
+		writeFileSync(
+			path,
+			JSON.stringify(
+				{
+					providers: {
+						"cloudflare-workers-ai": {
+							classifierModelOverrides: { "@cf/cloudflare/clef-2": { contextWindow: 8192 } },
+							modelOverrides: { c1: { maxTokens: 4096 } },
+						},
+						openai: {
+							imageModelOverrides: { "gpt-image-1": { cost: { imageOutput: 0.04 } } },
+							modelOverrides: { m1: { maxTokens: 4096 } },
+						},
+					},
+				},
+				null,
+				2,
+			),
+		);
+		expect(updateModelOverrides(path, "cloudflare-workers-ai", new Map([["c1", undefined]]))).toEqual({ ok: true, changed: true });
+		expect(updateModelOverrides(path, "openai", new Map([["m1", undefined]]))).toEqual({ ok: true, changed: true });
+		const snapOverrides = loadModelsJson(path);
+		expect(snapOverrides.providers["cloudflare-workers-ai"]?.modelOverrides).toBeUndefined();
+		expect(snapOverrides.providers["cloudflare-workers-ai"]?.classifierModelOverrides).toEqual({
+			"@cf/cloudflare/clef-2": { contextWindow: 8192 },
+		});
+		expect(snapOverrides.providers.openai?.modelOverrides).toBeUndefined();
+		expect(snapOverrides.providers.openai?.imageModelOverrides).toEqual({ "gpt-image-1": { cost: { imageOutput: 0.04 } } });
+
+		// Refuses when only an empty imageModelOverrides object remains (pi requires at least one entry).
+		writeFileSync(
+			path,
+			JSON.stringify({ providers: { openai: { imageModelOverrides: {}, modelOverrides: { m1: { maxTokens: 4096 } } } } }, null, 2),
+		);
+		const emptyNonChat = updateModelOverrides(path, "openai", new Map([["m1", undefined]]));
+		expect(emptyNonChat.ok).toBe(false);
+		expect(emptyNonChat.error).toMatch(/directive/);
+
 		// Refuses to leave an invalid provider object containing only non-directive keys (e.g. "name").
 		writeFileSync(
 			path,
